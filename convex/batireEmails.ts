@@ -10,9 +10,10 @@ import { esc, resendSend, storageImageUrl } from "./emails";
 
 const FROM = "Bâtire <no-reply@mesoutils.eco-solidaire.fr>";
 
-/** Ocre de marque Bâtire (`brand-500` / `brand-700` de l'app). */
-const BRAND = "#c9741f";
-const BRAND_DARK = "#834717";
+/** Bleu et vert du logo BâtiRe (`brand-600` / `brand-700` de l'app). */
+const BRAND = "#2795b3";
+const BRAND_DARK = "#1e718a";
+const BRAND_GREEN = "#8fbe2a";
 
 function appUrl() {
   return (process.env.BATIRE_APP_URL ?? "https://batire.groupemes.fr").replace(/\/$/, "");
@@ -34,7 +35,7 @@ function button(href: string, label: string) {
 function productImage(storageId: string | undefined) {
   if (!storageId) return "";
   return `<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="margin:0 0 22px;border-collapse:collapse;">
-    <tr><td align="center" style="background:#faf7f2;border:1px solid #efe6d9;border-radius:14px;padding:12px;">
+    <tr><td align="center" style="background:#f3f9fb;border:1px solid #d7eaf0;border-radius:14px;padding:12px;">
       <img src="${storageImageUrl(storageId)}" alt="" width="480" style="display:block;width:100%;max-width:480px;height:auto;border:0;border-radius:8px;outline:none;text-decoration:none;" />
     </td></tr>
   </table>`;
@@ -42,9 +43,9 @@ function productImage(storageId: string | undefined) {
 
 /** Encart de citation : motif de refus, consignes de dépôt. */
 function note(title: string, body: string) {
-  return `<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="margin:0 0 22px;background:#faf7f2;border:1px solid #efe6d9;border-left:4px solid ${BRAND};border-radius:12px;">
+  return `<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="margin:0 0 22px;background:#f3f9fb;border:1px solid #d7eaf0;border-left:4px solid ${BRAND};border-radius:12px;">
     <tr><td style="padding:14px 18px;font-family:Helvetica,Arial,sans-serif;">
-      <p style="margin:0 0 6px;font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8a7259;">${esc(title)}</p>
+      <p style="margin:0 0 6px;font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#1e718a;">${esc(title)}</p>
       <p style="margin:0;font-size:14px;line-height:1.6;color:#3f3f46;white-space:pre-line;">${esc(body)}</p>
     </td></tr>
   </table>`;
@@ -59,15 +60,18 @@ function shell(opts: { preheader: string; heading: string; intro: string; conten
     <meta name="color-scheme" content="light" />
     <style>@media (max-width:600px){.container{width:100% !important;}.px{padding-left:20px !important;padding-right:20px !important;}}</style>
   </head>
-  <body style="margin:0;padding:0;background:#f6f2ec;">
+  <body style="margin:0;padding:0;background:#eef6f8;">
     <div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;">${esc(opts.preheader)}</div>
-    <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="background:#f6f2ec;padding:24px 12px;">
+    <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="background:#eef6f8;padding:24px 12px;">
       <tr><td align="center">
-        <table role="presentation" cellpadding="0" cellspacing="0" width="600" class="container" style="width:600px;max-width:600px;background:#ffffff;border-radius:20px;overflow:hidden;border:1px solid #ece4d8;box-shadow:0 10px 40px rgba(24,24,27,0.06);">
+        <table role="presentation" cellpadding="0" cellspacing="0" width="600" class="container" style="width:600px;max-width:600px;background:#ffffff;border-radius:20px;overflow:hidden;border:1px solid #dbe9ee;box-shadow:0 10px 40px rgba(24,24,27,0.06);">
           <tr>
-            <td class="px" style="padding:22px 32px;border-bottom:1px solid #f1e9dd;border-top:4px solid ${BRAND};">
-              <p style="margin:0;font-family:Helvetica,Arial,sans-serif;font-size:20px;font-weight:800;letter-spacing:-.02em;color:#18181b;">BâtiRe<span style="color:${BRAND};">.</span></p>
-              <p style="margin:2px 0 0;font-family:Helvetica,Arial,sans-serif;font-size:12px;color:#a1a1aa;">Matériaux de réemploi</p>
+            <td class="px" style="padding:22px 32px;border-bottom:1px solid #e3eff3;border-top:4px solid ${BRAND};border-image:linear-gradient(90deg, ${BRAND} 0%, ${BRAND} 55%, ${BRAND_GREEN} 55%, ${BRAND_GREEN} 100%) 1;">
+              <table role="presentation" cellpadding="0" cellspacing="0" style="border-collapse:collapse;"><tr>
+                <td style="padding:0 16px 0 0;vertical-align:middle;"><img src="${appUrl()}/logo-BATIRE.jpg" alt="bâtiRE" width="64" height="64" style="display:block;width:64px;height:64px;border:0;outline:none;text-decoration:none;" /></td>
+                <td style="vertical-align:middle;border-left:1px solid #e3eff3;padding-left:16px;">
+                  <p style="margin:0;font-family:Helvetica,Arial,sans-serif;font-size:13px;font-weight:700;color:${BRAND_DARK};">Matériaux de réemploi</p>                </td>
+              </tr></table>
             </td>
           </tr>
           <tr>
@@ -78,8 +82,8 @@ function shell(opts: { preheader: string; heading: string; intro: string; conten
             </td>
           </tr>
           <tr>
-            <td class="px" style="padding:20px 32px;background:#faf7f2;border-top:1px solid #f1e9dd;">
-              <p style="margin:0;font-family:Helvetica,Arial,sans-serif;font-size:11px;line-height:1.6;color:#b8b0a4;">
+            <td class="px" style="padding:20px 32px;background:#f3f9fb;border-top:1px solid #e3eff3;">
+              <p style="margin:0;font-family:Helvetica,Arial,sans-serif;font-size:11px;line-height:1.6;color:#94a3b8;">
                 Message automatique — merci de ne pas y répondre. Une question ? Appelez BâtiRe au <a href="tel:+33375150475" style="color:${BRAND};font-weight:700;text-decoration:none;">03 75 15 04 75</a> ou écrivez-nous depuis la messagerie de votre espace client.
               </p>
             </td>
@@ -254,8 +258,8 @@ export const sendOrderReceipt = internalAction({
         `Votre paiement est confirmé pour cet article de la commande <strong>${esc(args.reference)}</strong>. Attendez la notification « Prêt à retirer » avant de vous déplacer. Chaque retrait est suivi séparément dans votre espace client.`,
       contentHtml:
         `<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="margin:0 0 22px;border-collapse:collapse;font-family:Helvetica,Arial,sans-serif;font-size:14px;color:#3f3f46;">
-          <tr><td style="padding:10px 0;border-bottom:1px solid #f1e9dd;">${esc(args.title)}</td>
-              <td align="right" style="padding:10px 0;border-bottom:1px solid #f1e9dd;">${esc(`${args.quantity} ${args.unit}`)}</td></tr>
+          <tr><td style="padding:10px 0;border-bottom:1px solid #e3eff3;">${esc(args.title)}</td>
+              <td align="right" style="padding:10px 0;border-bottom:1px solid #e3eff3;">${esc(`${args.quantity} ${args.unit}`)}</td></tr>
           <tr><td style="padding:10px 0;font-weight:700;color:#18181b;">Total payé</td>
               <td align="right" style="padding:10px 0;font-weight:700;color:#18181b;">${esc(total)}</td></tr>
         </table>` +
@@ -298,8 +302,8 @@ export const sendReservationConfirmation = internalAction({
         `Votre réservation <strong>${esc(args.reference)}</strong> est bien enregistrée. Le règlement se fait sur place, au retrait.`,
       contentHtml:
         `<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="margin:0 0 22px;border-collapse:collapse;font-family:Helvetica,Arial,sans-serif;font-size:14px;color:#3f3f46;">
-          <tr><td style="padding:10px 0;border-bottom:1px solid #f1e9dd;">${esc(args.title)}</td>
-              <td align="right" style="padding:10px 0;border-bottom:1px solid #f1e9dd;">${esc(`${args.quantity} ${args.unit}`)}</td></tr>
+          <tr><td style="padding:10px 0;border-bottom:1px solid #e3eff3;">${esc(args.title)}</td>
+              <td align="right" style="padding:10px 0;border-bottom:1px solid #e3eff3;">${esc(`${args.quantity} ${args.unit}`)}</td></tr>
           <tr><td style="padding:10px 0;font-weight:700;color:#18181b;">Total à régler au retrait</td>
               <td align="right" style="padding:10px 0;font-weight:700;color:#18181b;">${esc(total)}</td></tr>
         </table>` +
@@ -314,6 +318,26 @@ export const sendReservationConfirmation = internalAction({
 });
 
 /** L'équipe a répondu dans la messagerie : le client n'a pas à surveiller l'app. */
+/** Équipe logistique prévenue de chaque nouvelle demande Meslogistic. */
+const MESLOGISTIC_RECIPIENTS = ["m.iribarnegaray@eco-solidaire.fr", "l.charpentier@eco-solidaire.fr"];
+
+export const sendMeslogisticNewRequest = internalAction({
+  args: { reference: v.string(), title: v.string(), quantity: v.number(), unit: v.string(), customerName: v.string(), origin: v.string(), destination: v.string(), dueDate: v.optional(v.string()), source: v.string() },
+  handler: async (_ctx, args) => {
+    const due = args.dueDate ? new Date(`${args.dueDate}T12:00:00`).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", year: "numeric", timeZone: "Europe/Paris" }) : "Non renseignée";
+    const url = (process.env.MESLOGISTIC_APP_URL ?? "https://meslogistic.groupemes.fr").replace(/\/$/, "");
+    await resendSend(MESLOGISTIC_RECIPIENTS, `Nouvelle demande de navette ${args.reference} · échéance ${args.dueDate ? new Date(`${args.dueDate}T12:00:00`).toLocaleDateString("fr-FR", { timeZone: "Europe/Paris" }) : "à définir"}`, shell({
+      preheader: `${args.origin} → ${args.destination}`,
+      heading: "Nouvelle demande de navette",
+      intro: `Une demande <strong>${esc(args.reference)}</strong> vient d’arriver dans Meslogistic (${esc(args.source)}).`,
+      contentHtml: note("Échéance · arrivée au plus tard", due)
+        + note("Trajet", `${args.origin} → ${args.destination}`)
+        + note("Objets", `${args.quantity} ${args.unit} · ${args.title}${args.customerName ? `\nClient / demandeur : ${args.customerName}` : ""}`)
+        + button(url, "Ouvrir Meslogistic"),
+    }), FROM);
+  },
+});
+
 export const sendNewMessage = internalAction({
   args: {
     to: v.string(),
@@ -406,9 +430,86 @@ export const sendDonorWelcome = internalAction({
 
 
 export const sendPickupReady = internalAction({
-  args: { to: v.string(), reference: v.string(), title: v.string(), quantity: v.number(), unit: v.string(), location: v.object({ name: v.string(), address: v.string() }), hours: v.string() },
+  args: { to: v.string(), reference: v.string(), title: v.string(), quantity: v.number(), unit: v.string(), location: v.object({ name: v.string(), address: v.string() }), hours: v.string(), availableFrom: v.optional(v.string()) },
   handler: async (_ctx, args) => {
-    await resendSend(args.to, `Retrait ${args.reference} prêt à retirer`, shell({ preheader: "Votre retrait est disponible.", heading: "Votre retrait est prêt", intro: `Le retrait <strong>${esc(args.reference)}</strong> est disponible.`, contentHtml: note(args.title, `${args.quantity} ${args.unit}`) + note(args.location.name, `${args.location.address}\nHoraires : ${args.hours}`) + button(`${appUrl()}/mon-compte`, "Voir mes retraits") }), FROM);
+    const when = args.availableFrom ? ` à partir du <strong>${esc(args.availableFrom)}</strong>` : "";
+    await resendSend(args.to, `Retrait ${args.reference} disponible${args.availableFrom ? ` le ${args.availableFrom}` : ""}`, shell({ preheader: "Votre retrait est disponible.", heading: "Votre retrait est prêt", intro: `Le retrait <strong>${esc(args.reference)}</strong> est disponible${when}.`, contentHtml: note(args.title, `${args.quantity} ${args.unit}`) + note(args.location.name, `${args.location.address}\nHoraires d’ouverture : ${args.hours}\nPrésentez la référence ${args.reference} à l’équipe.`) + button(`${appUrl()}/mon-compte`, "Voir mes retraits") }), FROM);
+  },
+});
+
+/** Nos factures d'une commande payée par carte : un e-mail, un PDF par facture. */
+export async function sendOrderInvoicesMail(args: { to: string; name: string; files: Array<{ number: string; issuerName: string; total: string; pdfBase64: string }> }) {
+  const several = args.files.length > 1;
+  const list = args.files.map(file => `<li style="margin:0 0 6px;">Facture <strong>${esc(file.number)}</strong> · ${esc(file.issuerName)} · ${esc(file.total)} TTC</li>`).join("");
+  const html = shell({
+    preheader: several ? `Vos ${args.files.length} factures BâtiRe.` : `Votre facture ${args.files[0]!.number}.`,
+    heading: several ? "Vos factures" : "Votre facture",
+    intro: `Bonjour${args.name ? ` ${esc(args.name)}` : ""},<br/><br/>Merci pour votre achat. Vous trouverez ci-joint ${several ? "vos factures acquittées" : "votre facture acquittée"} :`,
+    contentHtml: `<ul style="margin:0 0 22px;padding-left:18px;font-family:Helvetica,Arial,sans-serif;font-size:14px;color:#3f3f46;">${list}</ul>` + button(`${appUrl()}/mon-compte?onglet=commandes`, "Suivre ma commande"),
+  });
+  return await resendSend(args.to, several ? "Vos factures BâtiRe" : `Facture ${args.files[0]!.number} — ${args.files[0]!.issuerName}`, html, FROM, args.files.map(file => ({ filename: `${file.number}.pdf`, content: file.pdfBase64 })));
+}
+
+/** Lien d'avis Google du Comptoir C (variable d'environnement pour le lien direct « rédiger un avis »). */
+const DEFAULT_GOOGLE_REVIEW_URL = "https://share.google/1PUY2ud2Oxcsnfped";
+
+/** Demande gagnée : on remercie le client et on l'invite à laisser un avis Google. */
+export const sendSatisfactionRequest = internalAction({
+  args: { to: v.string(), firstName: v.string(), reference: v.string() },
+  handler: async (_ctx, args) => {
+    const reviewUrl = process.env.BATIRE_GOOGLE_REVIEW_URL?.trim() || DEFAULT_GOOGLE_REVIEW_URL;
+    await resendSend(args.to, "Votre avis compte pour nous", shell({
+      preheader: "Une minute pour nous dire comment s'est passé votre retrait ?",
+      heading: "Merci pour votre achat !",
+      intro: `Bonjour ${esc(args.firstName)},<br/><br/>Votre commande <strong>${esc(args.reference)}</strong> vous a été remise. Votre retour nous aide à faire connaître le réemploi des matériaux : pouvez-vous prendre une minute pour donner votre avis sur Google ?`,
+      contentHtml: `<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="border-collapse:collapse;"><tr><td align="center" style="padding:0 0 10px;font-size:28px;letter-spacing:4px;color:#f5b301;">&#9733;&#9733;&#9733;&#9733;&#9733;</td></tr><tr><td align="center">${button(reviewUrl, "Donner mon avis sur Google")}</td></tr></table>`
+        + note("Une remarque ?", "Si quelque chose ne s'est pas bien passé, dites-le-nous aussi : chaque retour est lu par l'équipe du Comptoir C."),
+    }), FROM);
+  },
+});
+
+/** Équipe Bâtire prévenue de chaque nouvelle demande (achat, réservation, devis de livraison). */
+const BATIRE_TEAM_RECIPIENTS = ["mobilierpro@eco-solidaire.fr", "materiosol@eco-solidaire.fr"];
+
+export const sendTeamNewRequest = internalAction({
+  args: {
+    kind: v.string(),
+    reference: v.string(),
+    customer: v.object({ name: v.string(), email: v.string(), phone: v.optional(v.string()), company: v.optional(v.string()) }),
+    lines: v.array(v.object({ title: v.string(), quantity: v.number(), unit: v.string(), amountCents: v.optional(v.number()) })),
+    totalCents: v.optional(v.number()),
+    payment: v.optional(v.string()),
+    fulfillment: v.optional(v.string()),
+    crmPath: v.string(),
+  },
+  handler: async (_ctx, args) => {
+    const money = (cents: number) => (cents / 100).toLocaleString("fr-FR", { style: "currency", currency: "EUR" });
+    const rows = args.lines.map(line => `<tr><td style="padding:8px 0;border-bottom:1px solid #e3eff3;">${esc(line.title)}</td><td align="right" style="padding:8px 0;border-bottom:1px solid #e3eff3;white-space:nowrap;">${esc(`${line.quantity} ${line.unit}`)}${line.amountCents !== undefined ? ` · ${esc(money(line.amountCents))}` : ""}</td></tr>`).join("");
+    const total = args.totalCents !== undefined ? `<tr><td style="padding:10px 0;font-weight:700;color:#18181b;">Total TTC</td><td align="right" style="padding:10px 0;font-weight:700;color:#18181b;">${esc(money(args.totalCents))}</td></tr>` : "";
+    const client = [args.customer.company, args.customer.name, args.customer.email, args.customer.phone].filter(Boolean).map(value => esc(value!)).join("<br/>");
+    await resendSend(BATIRE_TEAM_RECIPIENTS, `Nouvelle demande Bâtire ${args.reference} · ${args.kind}`, shell({
+      preheader: `${args.customer.name} · ${args.lines.length} article${args.lines.length > 1 ? "s" : ""}`,
+      heading: `Nouvelle demande ${args.reference}`,
+      intro: `<strong>${esc(args.kind)}</strong>${args.fulfillment ? `<br/>${esc(args.fulfillment)}` : ""}${args.payment ? `<br/>Paiement : ${esc(args.payment)}` : ""}`,
+      contentHtml: `<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="margin:0 0 22px;border-collapse:collapse;font-family:Helvetica,Arial,sans-serif;font-size:14px;color:#3f3f46;">${rows}${total}</table>`
+        + note("Client", client)
+        + button(`${appUrl()}${args.crmPath}`, "Ouvrir dans le CRM"),
+    }), FROM);
+  },
+});
+
+/** Remboursement effectué depuis le CRM : le client reçoit le montant, le moyen et le motif. */
+export const sendRefundNotice = internalAction({
+  args: { to: v.string(), firstName: v.string(), reference: v.string(), title: v.string(), amountCents: v.number(), method: v.union(v.literal("card"), v.literal("cash"), v.literal("bank_transfer")), reason: v.optional(v.string()) },
+  handler: async (_ctx, args) => {
+    const amount = (args.amountCents / 100).toLocaleString("fr-FR", { style: "currency", currency: "EUR" });
+    const how = args.method === "card" ? "Le montant est recrédité sur la carte utilisée pour le paiement (comptez quelques jours selon votre banque)." : args.method === "cash" ? "Le remboursement vous est remis en espèces." : "Le remboursement vous est versé par virement.";
+    await resendSend(args.to, `Remboursement de votre demande ${args.reference}`, shell({
+      preheader: `${amount} remboursés.`,
+      heading: "Votre remboursement",
+      intro: `Bonjour ${esc(args.firstName)},<br/><br/>Nous vous remboursons <strong>${esc(amount)}</strong> pour « ${esc(args.title)} » (demande <strong>${esc(args.reference)}</strong>). ${how}`,
+      contentHtml: (args.reason ? note("Motif du remboursement", esc(args.reason)) : "") + button(`${appUrl()}/mon-compte?onglet=commandes`, "Mon espace client"),
+    }), FROM);
   },
 });
 
@@ -423,3 +524,65 @@ export const sendOfflineCartConfirmation = internalAction({
     await resendSend(args.to, `Demande ${args.reference} enregistrée`, shell({ preheader: "Votre demande a été enregistrée.", heading: "Votre demande est enregistrée", intro: `Votre demande <strong>${esc(args.reference)}</strong> de ${esc(amount)} est en attente de paiement.`, contentHtml: note(transfer ? "Virement bancaire" : "Paiement en espèces", instructions) + button(`${appUrl()}/mon-compte?onglet=commandes`, "Suivre ma commande") }), FROM);
   },
 });
+
+
+/**
+ * Le code en très gros, sélectionnable d'un seul geste (`user-select:all`) :
+ * aucun client mail n'exécute de script, la copie directe se fait sur la page
+ * ouverte par le bouton « Copier le code ».
+ */
+function promoCodeBlock(code: string, amount: string) {
+  return `<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="margin:0 0 18px;border-collapse:separate;">
+    <tr><td align="center" style="padding:22px 16px;background:#f3f9fb;border:3px dashed ${BRAND};border-radius:18px;">
+      <p style="margin:0 0 8px;font-family:Helvetica,Arial,sans-serif;font-size:12px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:${BRAND_DARK};">Votre code promo · ${esc(amount)}</p>
+      <p style="margin:0;font-family:'Courier New',Courier,monospace;font-size:34px;line-height:1.15;font-weight:900;letter-spacing:.08em;color:#18181b;-webkit-user-select:all;user-select:all;word-break:break-all;">${esc(code)}</p>
+    </td></tr>
+  </table>`;
+}
+
+export const sendPromoCode = internalAction({
+  args: { to: v.string(), firstName: v.string(), code: v.string(), kind: v.union(v.literal("amount"), v.literal("percent")), value: v.number(), reason: v.optional(v.string()), expiresAt: v.optional(v.number()) },
+  handler: async (_ctx, args) => {
+    const amount = args.kind === "percent" ? `${args.value} %` : (args.value / 100).toLocaleString("fr-FR", { style: "currency", currency: "EUR" });
+    const until = args.expiresAt ? `Valable jusqu’au ${new Date(args.expiresAt).toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric", timeZone: "Europe/Paris" })}, ` : "";
+    const hello = args.firstName ? `Bonjour ${esc(args.firstName)}, voici` : "Voici";
+    await resendSend(args.to, `Votre code promo BâtiRe : ${amount} de remise`, shell({
+      preheader: `Code ${args.code} : ${amount} de remise.`,
+      heading: `${amount} de remise sur votre prochaine commande`,
+      intro: `${hello} un code promo de <strong>${esc(amount)}</strong>${args.reason ? ` (${esc(args.reason)})` : ""}.`,
+      contentHtml: promoCodeBlock(args.code, amount)
+        + `<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="border-collapse:collapse;"><tr><td align="center">${button(`${appUrl()}/code-promo/${encodeURIComponent(args.code)}`, "Copier le code")}</td></tr></table>`
+        + note("Comment l’utiliser", `${until}utilisable une fois dans votre panier BâtiRe (hors frais de transfert) : le bouton « Copier le code » l’applique directement à votre panier. Vous pouvez aussi le présenter en boutique.`),
+    }), FROM);
+  },
+});
+
+
+/**
+ * Devis ou facture envoyé au client, PDF en pièce jointe. Fonction simple
+ * (pas une action) : l'action qui l'appelle vérifie les droits et trace l'envoi.
+ */
+/** Facture Stripe d'une demande réglée : PDF Stripe joint et lien vers la facture en ligne. */
+export async function sendStripeInvoiceMail(args: { to: string; name: string; number: string; issuerName: string; total: string; paidOn: string; method: string; url?: string; pdfBase64?: string }) {
+  const html = shell({
+    preheader: `Votre facture ${args.number} — ${args.total}`,
+    heading: "Votre facture",
+    intro: `Bonjour${args.name ? ` ${esc(args.name)}` : ""},<br/><br/>Merci pour votre achat. Veuillez trouver ${args.pdfBase64 ? "ci-joint" : "ci-dessous"} la facture <strong>${esc(args.number)}</strong> émise par <strong>${esc(args.issuerName)}</strong>, d’un montant de <strong>${esc(args.total)}</strong>.`,
+    contentHtml: note("Statut", `Payée le ${args.paidOn} · ${args.method}.`)
+      + (args.url ? button(args.url, "Voir la facture en ligne") : ""),
+  });
+  return await resendSend(args.to, `Facture ${args.number} — ${args.issuerName}`, html, FROM, args.pdfBase64 ? [{ filename: `Facture-${args.number}.pdf`, content: args.pdfBase64 }] : undefined);
+}
+
+export async function sendBillingDocMail(args: { to: string; name: string; type: "devis" | "facture"; number: string; issuerName: string; total: string; until?: string; message?: string; pdfBase64: string }) {
+  const label = args.type === "devis" ? "devis" : "facture";
+  const html = shell({
+    preheader: `Votre ${label} ${args.number} — ${args.total}`,
+    heading: args.type === "devis" ? "Votre devis" : "Votre facture",
+    intro: `Bonjour${args.name ? ` ${esc(args.name)}` : ""},<br/><br/>Veuillez trouver ci-joint ${args.type === "devis" ? "le devis" : "la facture"} <strong>${esc(args.number)}</strong> émis${args.type === "devis" ? "" : "e"} par <strong>${esc(args.issuerName)}</strong>, d’un montant de <strong>${esc(args.total)}</strong>.`,
+    contentHtml: (args.message ? note("Message", args.message) : "")
+      + note(args.type === "devis" ? "Validité" : "Échéance", args.until ? `${args.type === "devis" ? "Devis valable jusqu’au" : "À régler au plus tard le"} ${args.until}.` : "Voir le document joint.")
+      + (args.type === "devis" ? `<p style="margin:0 0 18px;font-family:Helvetica,Arial,sans-serif;font-size:14px;line-height:1.6;color:#3f3f46;">Pour l’accepter, renvoyez-le daté et signé avec la mention « Bon pour accord ».</p>` : ""),
+  });
+  return await resendSend(args.to, `${args.type === "devis" ? "Devis" : "Facture"} ${args.number} — ${args.issuerName}`, html, FROM, [{ filename: `${args.number}.pdf`, content: args.pdfBase64 }]);
+}

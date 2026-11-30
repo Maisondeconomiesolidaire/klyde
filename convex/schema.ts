@@ -523,7 +523,28 @@ export default defineSchema(
   {
   mlShuttles: defineTable({
     name: v.string(), scheduledDate: v.string(), createdAt: v.number(),
-  }),
+    /** Lieu de départ de la navette (v2). */
+    origin: v.optional(v.string()),
+    /** Lieu d'arrivée de la navette : dernier arrêt de la tournée. */
+    destination: v.optional(v.string()),
+    /** Statut de la navette (v2). Absent : déduit de ses demandes. */
+    status: v.optional(v.union(v.literal("planifiee"), v.literal("en_route"), v.literal("terminee"))),
+    departedAt: v.optional(v.number()),
+    completedAt: v.optional(v.number()),
+    /** Navette née d'une réservation de véhicule Mes Outils (onglet Navettes). */
+    vehicleReservationId: v.optional(v.id("vehicleReservations")),
+    /** Conducteur : la personne qui a pris les objets sur son trajet. */
+    driverName: v.optional(v.string()),
+    driverClerkId: v.optional(v.string()),
+    vehicleName: v.optional(v.string()),
+    /** Conducteur assigné par la logistique (salarié @eco-solidaire.fr). */
+    driverEmail: v.optional(v.string()),
+    /** Navette finalisée : le conducteur a reçu son QR code par e-mail. */
+    finalizedAt: v.optional(v.number()),
+    finalizedBy: v.optional(v.string()),
+    /** QR code (PNG) envoyé au conducteur : ouvre la page de ramassage /scan/<id>. */
+    qrStorageId: v.optional(v.id("_storage")),
+  }).index("by_vehicleReservationId", ["vehicleReservationId"]),
   mlRequests: defineTable({
     shuttleId: v.optional(v.id("mlShuttles")),
     receivedQuantity: v.optional(v.number()),
@@ -537,6 +558,17 @@ export default defineSchema(
     notes: v.optional(v.string()), createdAt: v.number(), updatedAt: v.number(),
     /** Échéance : date à laquelle le lot doit être arrivé à destination (YYYY-MM-DD). */
     dueDate: v.optional(v.string()),
+    /** Chargement confirmé dans sa navette (v2) : condition du départ. */
+    loadedAt: v.optional(v.number()),
+    loadedBy: v.optional(v.string()),
+    /**
+     * Objet proposé au conducteur d'un trajet Mes Outils (navette née d'une
+     * réservation de véhicule) : « a_confirmer » tant que la logistique n'a
+     * pas envoyé sa proposition (bouton « Confirmer »), « proposee » tant
+     * qu'il n'a pas répondu, « acceptee » quand il accepte. Un refus le
+     * retire de la navette.
+     */
+    driverDecision: v.optional(v.union(v.literal("a_confirmer"), v.literal("proposee"), v.literal("acceptee"))),
   }).index("by_orderId", ["orderId"]).index("by_status", ["status"]).index("by_shuttleId", ["shuttleId"]),
   mlEvents: defineTable({
     requestId: v.id("mlRequests"), actor: v.string(), message: v.string(), createdAt: v.number(),
@@ -1439,6 +1471,7 @@ export default defineSchema(
       v.literal("post_commented"),
       v.literal("deal_interest"),
       v.literal("vehicle_reservation_request"),
+      v.literal("navette_proposal"),
     ),
     title: v.string(),
     body: v.optional(v.string()),
@@ -1489,8 +1522,13 @@ export default defineSchema(
     attendees: v.optional(v.number()),
     start: v.number(),
     end: v.number(),
-    status: v.optional(v.union(v.literal("confirmed"), v.literal("cancelled"))),
+    /** « pending » : date d'une série récurrente en attente de validation (Salles › Réservations). */
+    status: v.optional(v.union(v.literal("confirmed"), v.literal("cancelled"), v.literal("pending"))),
     notes: v.optional(v.string()),
+    /** Réservation récurrente : toutes les dates d'une série partagent cet identifiant. */
+    recurrenceId: v.optional(v.string()),
+    /** Règle lisible de la série, ex. « tous les 1 semaine jusqu'au 30/06/2027 ». */
+    recurrenceLabel: v.optional(v.string()),
     createdAt: v.number(),
     // Retour (« remarques ») demandé automatiquement après le créneau.
     feedbackRequestedAt: v.optional(v.number()),
@@ -1506,7 +1544,8 @@ export default defineSchema(
     .index("by_roomId", ["roomId"])
     .index("by_clerkId", ["clerkId"])
     .index("by_bookedForClerkId", ["bookedForClerkId"])
-    .index("by_start", ["start"]),
+    .index("by_start", ["start"])
+    .index("by_recurrenceId", ["recurrenceId"]),
 
   /** Équipements réservables (mêmes règles que les salles : créneau libre = confirmé). */
   equipments: defineTable({
@@ -1559,6 +1598,23 @@ export default defineSchema(
     // Transport d'objets/matériel (déménagement, collecte volumineuse…).
     willTransport: v.optional(v.boolean()),
     transportDetails: v.optional(v.string()),
+    /**
+     * Destination du trajet (lieu ou adresse choisi via la recherche Mapbox).
+     * Le départ est toujours le Solidarium (4 rue de la Prairie, Lachapelle-aux-Pots)
+     * et le trajet est un aller-retour.
+     */
+    destination: v.optional(v.object({
+      label: v.string(),
+      address: v.optional(v.string()),
+      longitude: v.number(),
+      latitude: v.number(),
+    })),
+    /** Kilométrage aller-retour calculé (Solidarium → destination × 2), en km. */
+    routeKm: v.optional(v.number()),
+    /** L'utilisateur a confirmé (ou corrigé) le kilométrage, repris dans `expectedKm`. */
+    kmConfirmed: v.optional(v.boolean()),
+    /** Sites logistiques sur la route (clés Meslogistic : comptoir_c, esspace_150…). */
+    sitesOnRoute: v.optional(v.array(v.string())),
     start: v.number(),
     end: v.number(),
     status: v.union(
@@ -1596,13 +1652,17 @@ export default defineSchema(
         }),
       ),
     ),
+    /** Réservation récurrente : toutes les dates d'une série partagent cet identifiant. */
+    recurrenceId: v.optional(v.string()),
+    recurrenceLabel: v.optional(v.string()),
     createdAt: v.number(),
   })
     .index("by_vehicleId", ["vehicleId"])
     .index("by_clerkId", ["clerkId"])
     .index("by_bookedForClerkId", ["bookedForClerkId"])
     .index("by_status", ["status"])
-    .index("by_start", ["start"]),
+    .index("by_start", ["start"])
+    .index("by_recurrenceId", ["recurrenceId"]),
 
   vehicleMaintenanceTasks: defineTable({
     vehicleId: v.id("vehicles"),
@@ -2113,6 +2173,13 @@ export default defineSchema(
     actualSalePrice: v.optional(v.number()),
     /** Nombre de vues affiché par Vinted au moment où l'article est vendu. */
     viewsAtSale: v.optional(v.number()),
+    /**
+     * « Même vente » : plusieurs articles achetés par la même personne, dans un
+     * seul panier. Le prix du panier est réparti sur les articles
+     * (`actualSalePrice`) ; `saleBundleTotal` garde le montant encaissé.
+     */
+    saleBundleId: v.optional(v.string()),
+    saleBundleTotal: v.optional(v.number()),
     parcelSize: v.optional(v.string()),
     gender: v.optional(v.string()),
     style: v.optional(v.string()),
@@ -2197,7 +2264,8 @@ export default defineSchema(
     .index("by_createdAt", ["createdAt"])
     .index("by_sku", ["sku"])
     .index("by_boutiquePublished", ["publishedOnBoutique"])
-    .index("by_featured", ["featured"]),
+    .index("by_featured", ["featured"])
+    .index("by_saleBundle", ["saleBundleId"]),
 
   /**
    * Mode vacances de Klyd : la boutique Vinted tourne au ralenti.
@@ -3064,6 +3132,8 @@ export default defineSchema(
       v.literal("formation"),
       v.literal("pmsmp"),
       v.literal("recup"),
+      v.literal("production_interne"),
+      v.literal("production_externe"),
     ),
     startAt: v.number(),
     endAt: v.number(),
@@ -3115,6 +3185,8 @@ export default defineSchema(
     quantity: v.number(),
     /** Prix pour UNE unité de vente (un m³, une tonne, une palette…). */
     price: v.number(),
+    /** Prix HT d'une unité de vente (TVA 20 %). `price` reste le prix TTC payé par le client. */
+    priceHt: v.optional(v.number()),
     /** Prix barré : le neuf équivalent, pour situer l'économie du réemploi. */
     originalPrice: v.optional(v.number()),
     /** Conditionnement : « palette de 60 sacs », « botte de 10 ». */
@@ -3260,6 +3332,8 @@ export default defineSchema(
     /** Suivi interne, non visible du client. */
     internalNotes: v.optional(v.string()),
     depot: v.optional(v.string()),
+    /** Moyen de paiement souhaité (livraison : le virement est ouvert à tous). */
+    paymentMethod: v.optional(v.union(v.literal("card"), v.literal("cash"), v.literal("bank_transfer"))),
     /** Compte client Clerk rattaché, si la demande vient d'un utilisateur connu. */
     userId: v.optional(v.string()),
     createdAt: v.number(),
@@ -3278,6 +3352,13 @@ export default defineSchema(
     readyAt: v.optional(v.number()),
     collectedAt: v.optional(v.number()),
     pickupHours: v.optional(v.string()),
+    /** Date (AAAA-MM-JJ) à partir de laquelle le lot peut être retiré. */
+    availableFrom: v.optional(v.string()),
+    /** Dernier envoi au client de l'avis « disponible » (indépendant de `readyAt`). */
+    customerNotifiedAt: v.optional(v.number()),
+    /** Demande perdue (client jamais venu, désistement…) : sort du suivi des retraits. */
+    lostAt: v.optional(v.number()),
+    lostReason: v.optional(v.string()),
     logisticsSourceDepot: v.optional(v.string()),
     reference: v.string(),
     materialId: v.id("btMaterials"),
@@ -3317,14 +3398,189 @@ export default defineSchema(
     stripeSessionId: v.optional(v.string()),
     stripePaymentIntentId: v.optional(v.string()),
     paidAt: v.optional(v.number()),
+    /** Remboursement Stripe effectué depuis le CRM Bâtire. */
+    stripeRefundId: v.optional(v.string()),
+    refundedAt: v.optional(v.number()),
+    refundedAmountCents: v.optional(v.number()),
+    refundedBy: v.optional(v.string()),
+    /** Moyen du remboursement (carte = via Stripe ; espèces / virement = rendu hors Stripe et enregistré). */
+    refundMethod: v.optional(v.union(v.literal("card"), v.literal("cash"), v.literal("bank_transfer"))),
+    refundReason: v.optional(v.string()),
+    /** Avoir Stripe émis sur la facture de la demande après remboursement. */
+    stripeCreditNoteId: v.optional(v.string()),
+    stripeCreditNoteNumber: v.optional(v.string()),
+    stripeCreditNotePdfUrl: v.optional(v.string()),
+    stripeCreditNoteError: v.optional(v.string()),
+    /** Remise d'un code promo Bâtire, déjà déduite de `amountCents`. */
+    discountCents: v.optional(v.number()),
+    promoCode: v.optional(v.string()),
     userId: v.optional(v.string()),
     createdAt: v.number(),
+    /** Facture Stripe émise au paiement (Checkout pour la carte, payée hors Stripe sinon). */
+    stripeInvoiceId: v.optional(v.string()),
+    stripeInvoiceProvider: v.optional(v.union(v.literal("recycapp"), v.literal("bennespro"))),
+    stripeInvoiceNumber: v.optional(v.string()),
+    stripeInvoiceStatus: v.optional(v.string()),
+    stripeInvoiceUrl: v.optional(v.string()),
+    stripeInvoicePdfUrl: v.optional(v.string()),
+    stripeInvoiceTotalCents: v.optional(v.number()),
+    stripeInvoicePendingAt: v.optional(v.number()),
+    stripeInvoiceError: v.optional(v.string()),
+    invoiceSentAt: v.optional(v.number()),
+    invoiceSentTo: v.optional(v.string()),
+    /** Stock déjà décompté à la création (panier / réservation) : rien à retirer au paiement. */
+    stockDeducted: v.optional(v.boolean()),
+    /** Équipe (mobilierpro@, materiosol@) prévenue de cette nouvelle demande. */
+    teamNotifiedAt: v.optional(v.number()),
+    /** Demande d'avis (Google, Comptoir C) envoyée au client après la remise. */
+    satisfactionSentAt: v.optional(v.number()),
   })
     .index("by_status", ["status"])
     .index("by_reference", ["reference"])
     .index("by_material", ["materialId"])
     .index("by_stripeSession", ["stripeSessionId"])
-    .index("by_user_createdAt", ["userId", "createdAt"]),
+    .index("by_user_createdAt", ["userId", "createdAt"])
+    .index("by_purchaseReference", ["purchaseReference"]),
+
+  /**
+   * Panier Bâtire : quantité retirée du stock pendant 30 minutes après la
+   * dernière modification du panier (voir batireCart.ts).
+   */
+  btCartHolds: defineTable({
+    holderKey: v.string(),
+    materialId: v.id("btMaterials"),
+    quantity: v.number(),
+    expiresAt: v.number(),
+    createdAt: v.number(),
+  })
+    .index("by_holder", ["holderKey"])
+    .index("by_holder_material", ["holderKey", "materialId"])
+    .index("by_material", ["materialId"])
+    .index("by_expiresAt", ["expiresAt"]),
+
+  /**
+   * Devis Stripe d'une demande Bâtire (onglet Devis du CRM). Le devis est créé
+   * et finalisé chez Stripe (PDF officiel), puis accepté → facture Stripe.
+   */
+  /**
+   * Codes promo Bâtire, émis depuis une demande (geste commercial, article
+   * défectueux…). Usage unique, sur un panier de la boutique.
+   */
+  btPromoCodes: defineTable({
+    code: v.string(),
+    kind: v.union(v.literal("amount"), v.literal("percent")),
+    /** Centimes pour un montant, pourcentage (1–100) sinon. */
+    value: v.number(),
+    reason: v.optional(v.string()),
+    sourceOrderId: v.optional(v.id("btOrders")),
+    customerEmail: v.optional(v.string()),
+    expiresAt: v.optional(v.number()),
+    createdBy: v.optional(v.string()),
+    createdAt: v.number(),
+    emailedAt: v.optional(v.number()),
+    canceledAt: v.optional(v.number()),
+    usedAt: v.optional(v.number()),
+    usedOrderIds: v.optional(v.array(v.id("btOrders"))),
+    usedReference: v.optional(v.string()),
+    usedDiscountCents: v.optional(v.number()),
+  })
+    .index("by_code", ["code"])
+    .index("by_sourceOrderId", ["sourceOrderId"]),
+
+  /** Clients de facturation Bâtire (devis / factures), créés depuis le CRM. */
+  btBillingClients: defineTable({
+    company: v.optional(v.string()),
+    firstName: v.optional(v.string()),
+    lastName: v.optional(v.string()),
+    email: v.optional(v.string()),
+    phone: v.optional(v.string()),
+    address: v.optional(v.string()),
+    postalCode: v.optional(v.string()),
+    city: v.optional(v.string()),
+    siret: v.optional(v.string()),
+    vatNumber: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  }).index("by_email", ["email"]),
+
+  /**
+   * Devis et factures Bâtire. Émetteur : la Recyclerie pour le mobilier,
+   * MATERIOSOL pour le reste. Numérotation continue par émetteur, type et
+   * année ; le client est figé dans le document (copie au moment de l'émission).
+   */
+  btBillingDocs: defineTable({
+    type: v.union(v.literal("devis"), v.literal("facture")),
+    issuer: v.union(v.literal("recyclerie"), v.literal("materiosol")),
+    number: v.string(),
+    year: v.number(),
+    seq: v.number(),
+    status: v.union(v.literal("en_attente"), v.literal("accepte"), v.literal("refuse"), v.literal("annule"), v.literal("a_regler"), v.literal("payee")),
+    clientId: v.optional(v.id("btBillingClients")),
+    client: v.object({
+      company: v.optional(v.string()), firstName: v.optional(v.string()), lastName: v.optional(v.string()),
+      email: v.optional(v.string()), phone: v.optional(v.string()), address: v.optional(v.string()),
+      postalCode: v.optional(v.string()), city: v.optional(v.string()), siret: v.optional(v.string()), vatNumber: v.optional(v.string()),
+    }),
+    /** Prix TTC en centimes. */
+    lines: v.array(v.object({ materialId: v.optional(v.id("btMaterials")), label: v.string(), quantity: v.number(), unit: v.optional(v.string()), unitPriceCents: v.number() })),
+    vatRate: v.number(),
+    totalCents: v.number(),
+    issueDate: v.string(),
+    validUntil: v.optional(v.string()),
+    dueDate: v.optional(v.string()),
+    notes: v.optional(v.string()),
+    sourceQuoteId: v.optional(v.id("btBillingDocs")),
+    invoiceId: v.optional(v.id("btBillingDocs")),
+    /** Demande Bâtire d'origine (onglet Facturation de la popup). */
+    orderId: v.optional(v.id("btOrders")),
+    /** Dernier envoi du PDF au client par email. */
+    sentAt: v.optional(v.number()),
+    sentTo: v.optional(v.string()),
+    paidAt: v.optional(v.number()),
+    paymentMethod: v.optional(v.string()),
+    statusAt: v.optional(v.number()),
+    createdBy: v.optional(v.string()),
+    createdAt: v.number(),
+  })
+    .index("by_type", ["type"])
+    .index("by_orderId", ["orderId"])
+    .index("by_issuer_type_year_seq", ["issuer", "type", "year", "seq"]),
+
+  /** Emplacements de stockage Bâtire (« allée B3 »…), rattachés à un lieu. */
+  btStorageSlots: defineTable({
+    location: v.string(),
+    label: v.string(),
+    /** Stockage, zone de départ ou d'arrivée des marchandises (absent = stockage). */
+    kind: v.optional(v.union(v.literal("stockage"), v.literal("depart"), v.literal("arrivee"))),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  }).index("by_location", ["location"]),
+
+  btQuotes: defineTable({
+    orderId: v.id("btOrders"),
+    /** Compte Stripe qui porte le devis (celui du vendeur du matériau). */
+    provider: v.union(v.literal("recycapp"), v.literal("bennespro")),
+    status: v.union(v.literal("ouvert"), v.literal("accepte"), v.literal("annule")),
+    lines: v.array(v.object({ label: v.string(), quantity: v.number(), unitAmountCents: v.number() })),
+    totalCents: v.number(),
+    note: v.optional(v.string()),
+    expiresAt: v.number(),
+    stripeCustomerId: v.string(),
+    stripeQuoteId: v.string(),
+    quoteNumber: v.optional(v.string()),
+    pdfStorageId: v.optional(v.id("_storage")),
+    createdBy: v.optional(v.string()),
+    createdAt: v.number(),
+    acceptedAt: v.optional(v.number()),
+    canceledAt: v.optional(v.number()),
+    stripeInvoiceId: v.optional(v.string()),
+    invoiceNumber: v.optional(v.string()),
+    invoiceStatus: v.optional(v.string()),
+    invoiceUrl: v.optional(v.string()),
+    invoicePdfUrl: v.optional(v.string()),
+    invoiceSentAt: v.optional(v.number()),
+    invoicePaidAt: v.optional(v.number()),
+  }).index("by_orderId", ["orderId"]),
 
   /**
    * Messagerie Bâtire : un fil par client et par matériau.

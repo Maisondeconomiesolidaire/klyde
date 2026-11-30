@@ -10,9 +10,9 @@ import { ensureOrderTransport } from "./meslogistic";
  * vente, ni le prix ni le stock ne veulent dire quoi que ce soit.
  */
 import { ConvexError, v } from "convex/values";
-import { action, env, internalMutation, internalQuery, mutation, query } from "./_generated/server";
+import { action, env, internalAction, internalMutation, internalQuery, mutation, query } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
-import type { MutationCtx, QueryCtx } from "./_generated/server";
+import type { ActionCtx, MutationCtx, QueryCtx } from "./_generated/server";
 import { thumbnailUrl } from "./thumbnails";
 import { api, internal } from "./_generated/api";
 import {
@@ -23,10 +23,13 @@ import {
   formatUserName,
 } from "./lib";
 import { recycappSecretKey, stripeRequest } from "./stripe";
+import { sendBillingDocMail } from "./batireEmails";
+import { checkoutCustomer, vatTaxRate, withVat } from "./batireStripeInvoices";
+import { CART_HOLD_MS, consumeHold, releaseHold } from "./batireCart";
 import { btCondition, btMaterialStatus, btUnit } from "./schema";
 
 const PAGE_MATERIAUX = "batire:materiaux";
-const PAGE_DEMANDES = "batire:demandes";
+export const PAGE_DEMANDES = "batire:demandes";
 /** Toute famille de mobilier est vendue par la Recyclerie. */
 function isRecyclerieFurniture(category: string) {
   return category.trim().toLocaleLowerCase("fr-FR").startsWith("mobilier");
@@ -34,18 +37,18 @@ function isRecyclerieFurniture(category: string) {
 
 /**
  * Mobilier → compte Stripe Recyclerie. Tout le reste → compte Stripe
- * MatériauSol / Déchet'Lab, dont la clé est administrée par Bennes Pro.
+ * MATERIOSOL / Déchet'Lab, dont la clé est administrée par Bennes Pro.
  */
 function stripeKeyForCategory(category: string) {
   if (isRecyclerieFurniture(category)) return recycappSecretKey();
   if (!env.BENNESPRO_STRIPE_SECRET_KEY) {
     throw new ConvexError(
-      "Paiement en ligne indisponible : la clé Stripe MatériauSol / Déchet'Lab n'est pas configurée côté Convex.",
+      "Paiement en ligne indisponible : la clé Stripe MATERIOSOL / Déchet'Lab n'est pas configurée côté Convex.",
     );
   }
   return env.BENNESPRO_STRIPE_SECRET_KEY;
 }
-function stripeProviderForCategory(category: string): "recycapp" | "bennespro" {
+export function stripeProviderForCategory(category: string): "recycapp" | "bennespro" {
   return isRecyclerieFurniture(category) ? "recycapp" : "bennespro";
 }
 
@@ -120,6 +123,7 @@ const materialFields = {
   unit: btUnit,
   quantity: v.number(),
   price: v.number(),
+  priceHt: v.optional(v.number()),
   originalPrice: v.optional(v.number()),
   packaging: v.optional(v.string()),
   lengthCm: v.optional(v.number()),
@@ -190,9 +194,25 @@ function assertPublishable(published: boolean, price: number) {
   }
 }
 
+/** TVA appliquée aux ventes Bâtire : les prix catalogue sont TTC. */
+export const BATIRE_VAT_RATE = 0.2;
+const round2 = (value: number) => Math.round(value * 100) / 100;
+/** Prix HT d'un prix TTC (TVA 20 %), au centime. */
+export const priceHtOf = (ttc: number) => round2(ttc / (1 + BATIRE_VAT_RATE));
+
+/**
+ * Prix HT cohérent avec le TTC : celui saisi s'il redonne bien le TTC
+ * (saisie côté HT), sinon recalculé depuis le TTC.
+ */
+function consistentPriceHt(price: number, priceHt: unknown) {
+  const ht = Number(priceHt);
+  return Number.isFinite(ht) && ht >= 0 && Math.abs(round2(ht * (1 + BATIRE_VAT_RATE)) - price) < 0.005 ? round2(ht) : priceHtOf(price);
+}
+
 /** Champs normalisés : un prix ou un stock négatif n'a pas de sens. */
 function normalizeMaterial(args: Record<string, unknown>) {
   const price = Math.max(0, Number(args.price) || 0);
+  const priceHt = consistentPriceHt(price, args.priceHt);
   const quantity = Math.max(0, Number(args.quantity) || 0);
   // Un prix barré inférieur ou égal au prix de vente n'affiche aucune remise :
   // on le laisse tomber plutôt que de barrer un chiffre plus bas.
@@ -208,6 +228,7 @@ function normalizeMaterial(args: Record<string, unknown>) {
   return {
     ...args,
     price,
+    priceHt,
     originalPrice,
     quantity,
     materials: list,
@@ -444,6 +465,16 @@ export const removeMaterial = mutation({
   args: { id: v.id("btMaterials") },
   handler: async (ctx, { id }) => {
     await requireCrmPermission(ctx, PAGE_MATERIAUX, "delete");
+    const material = await ctx.db.get(id);
+    if (!material) return;
+    // Garde-fou : un matériau engagé dans une demande ou un transit en cours ne disparaît pas.
+    const orders = await ctx.db.query("btOrders").withIndex("by_material", q => q.eq("materialId", id)).collect();
+    const active = orders.filter(order => order.status === "en_attente" || order.status === "reservee" || (order.status === "payee" && !order.collectedAt && !order.lostAt && !order.refundedAt));
+    if (active.length) throw new ConvexError(`Impossible de supprimer « ${material.title} » : ${active.length > 1 ? `${active.length} demandes en cours le concernent` : "une demande en cours le concerne"} (${active.slice(0, 3).map(order => `#${order.pickupReference ?? order.purchaseReference ?? order.reference}`).join(", ")}). Clôturez-les ou mettez-le hors ligne.`);
+    for (const status of ["a_preparer", "en_transit"] as const) {
+      const transits = await ctx.db.query("mlRequests").withIndex("by_status", q => q.eq("status", status)).take(1000);
+      if (transits.some(row => row.materialId === id)) throw new ConvexError(`Impossible de supprimer « ${material.title} » : un transit Meslogistic est en cours pour ce matériau.`);
+    }
     // Le QR code collé sur le matériau redevient libre pour un autre lot.
     const codes = await ctx.db
       .query("btQrCodes")
@@ -847,21 +878,57 @@ const pickupLocations = {
   esspace_150: { name: "Esspace 150 / Recyclerie de Gournay", address: "150 Rte de Paris, 76220 Gournay-en-Bray" },
 } as const;
 
-const PICKUP_TRANSFER_FEE_CENTS = 3500;
+/** Forfait de transfert inter-site : offert jusqu'au 01/01/2027, puis 9,90 €. */
+const FREE_TRANSFER_UNTIL = Date.parse("2027-01-01T00:00:00+01:00");
+function transferFeeCents() {
+  return Date.now() < FREE_TRANSFER_UNTIL ? 0 : 990;
+}
+
+/** Délai laissé au client pour payer en ligne (Stripe impose 30 min minimum). */
+const CHECKOUT_TTL_SECONDS = 31 * 60;
 
 /** Accepte les anciens libellés saisis librement, tout en comparant les lieux canoniques. */
 function storageLocationId(depot?: string): keyof typeof pickupLocations | undefined {
   const value = depot?.trim().toLocaleLowerCase("fr-FR") ?? "";
   if (!value) return undefined;
   if (value.includes("comptoir")) return "comptoir_c";
-  if (value.includes("solidarium") || value.includes("usine") || value.includes("pays de bray") || value.includes("lachapelle")) return "recyclerie_pays_de_bray";
+  // Usine Agile et Déchet'Lab : stockage interne rattaché au site de Lachapelle-aux-Pots pour la vente et les transferts.
+  if (value.includes("solidarium") || value.includes("usine") || value.includes("pays de bray") || value.includes("lachapelle") || value.includes("dechet") || value.includes("déchet")) return "recyclerie_pays_de_bray";
   if (value.includes("esspace") || value.includes("gournay")) return "esspace_150";
   return undefined;
+}
+
+/** Lieux de stockage internes (CRM seulement, jamais lieux de retrait en boutique). */
+const INTERNAL_STORAGE_SITES = { usine_agile: "Usine Agile", dechet_lab: "Déchet'Lab" } as const;
+/** Lieu de stockage tel que le CRM le classe (emplacements, filtres) : les sites internes gardent leur propre lieu. */
+function storageSiteId(depot?: string): string | undefined {
+  const value = depot?.trim().toLocaleLowerCase("fr-FR") ?? "";
+  if (value.includes("usine agile")) return "usine_agile";
+  if (value.includes("dechet") || value.includes("déchet")) return "dechet_lab";
+  return storageLocationId(depot);
+}
+function storageSiteName(id: string) {
+  return id in INTERNAL_STORAGE_SITES ? INTERNAL_STORAGE_SITES[id as keyof typeof INTERNAL_STORAGE_SITES] : pickupLocations[id as keyof typeof pickupLocations].name;
 }
 
 async function nextOrderReference(ctx: { db: { query: (t: "btOrders") => any } }) {
   const all = await ctx.db.query("btOrders").collect();
   return `BT${String(all.length + 1).padStart(5, "0")}`;
+}
+
+/**
+ * Adresse de facturation du compte client (espace client) : obligatoire pour
+ * commander, quel que soit le type de client. Elle figure sur nos factures.
+ */
+export async function billingAddressOf(ctx: QueryCtx | MutationCtx, userId: string) {
+  const profile = await ctx.db.query("btDonorProfiles").withIndex("by_clerkId", q => q.eq("clerkId", userId)).unique();
+  const address = profile?.address?.trim(), postalCode = profile?.postalCode?.trim(), city = profile?.city?.trim();
+  return address && postalCode && city ? { address, postalCode, city } : null;
+}
+async function requireBillingAddress(ctx: QueryCtx | MutationCtx, userId: string) {
+  const billing = await billingAddressOf(ctx, userId);
+  if (!billing) throw new ConvexError("Renseignez votre adresse de facturation (adresse, code postal, ville) dans votre espace client avant de commander.");
+  return billing;
 }
 
 /** Fige prix et quantité d'une commande, payée en ligne ou réservée. */
@@ -878,9 +945,12 @@ async function insertOrder(
     purchaseReference?: string;
     pickupReference?: string;
     userId?: string;
+    /** Panier d'où vient la commande : sa quantité bloquée sert la commande. */
+    holderKey?: string;
   },
   status: "en_attente" | "reservee",
 ) {
+  if (args.userId) await requireBillingAddress(ctx, args.userId);
   const material = await ctx.db.get(args.materialId);
   if (!material) throw new ConvexError("Matériau introuvable.");
   if (material.status !== "disponible") {
@@ -889,11 +959,16 @@ async function insertOrder(
   if (material.price <= 0) throw new ConvexError("Ce matériau n'a pas de prix.");
   const quantity = Math.max(0, Number(args.quantity) || 0);
   if (quantity <= 0) throw new ConvexError("Indiquez une quantité.");
-  if (quantity > material.quantity) {
+  // Le panier a déjà retiré sa quantité du stock : elle sert d'abord la commande.
+  const fromHold = await consumeHold(ctx, args.holderKey, args.materialId);
+  const available = material.quantity + fromHold;
+  if (quantity > available) {
     throw new ConvexError(
-      `Stock insuffisant : ${material.quantity} ${material.unit} disponible.`,
+      `Stock insuffisant pour « ${material.title} » : ${Math.round(available * 100) / 100} ${material.unit} disponible.`,
     );
   }
+  // Panier rendu au-delà de la quantité commandée, le reste décompté du stock.
+  await ctx.db.patch(material._id, { quantity: Math.round((available - quantity) * 1000) / 1000, updatedAt: Date.now() });
 
   const pickupFeeCents = Math.max(0, Math.round(args.pickupFeeCents ?? 0));
   const amountCents = Math.round(material.price * quantity * 100) + pickupFeeCents;
@@ -918,11 +993,103 @@ async function insertOrder(
     channel: args.channel,
     status,
     userId: args.userId,
+    stockDeducted: true,
     createdAt: Date.now(),
   });
-  if (status === "reservee") await ensureOrderTransport(ctx, orderId);
+  // Aucun transit automatique : l'équipe Bâtire crée la demande d'enlèvement
+  // (avec son échéance) depuis la fiche de la demande.
   return { orderId, reference, amountCents, pickupFeeCents, title: material.title, unit: material.unit };
 }
+
+/**
+ * Nouvelle demande : l'équipe Bâtire (mobilierpro@, materiosol@) reçoit le
+ * détail. Une seule fois par demande (`teamNotifiedAt`).
+ */
+async function notifyTeamOfOrders(ctx: MutationCtx, orderIds: Id<"btOrders">[], kind: string) {
+  const orders = (await Promise.all(orderIds.map(id => ctx.db.get(id)))).filter((order): order is Doc<"btOrders"> => Boolean(order) && !order!.teamNotifiedAt);
+  if (!orders.length) return;
+  const now = Date.now();
+  for (const order of orders) await ctx.db.patch(order._id, { teamNotifiedAt: now });
+  const first = orders[0]!;
+  const fee = orders.reduce((sum, order) => sum + (order.pickupFeeCents ?? 0), 0);
+  const location = first.pickupLocation ? pickupLocations[first.pickupLocation] : undefined;
+  await ctx.scheduler.runAfter(0, internal.batireEmails.sendTeamNewRequest, {
+    kind,
+    reference: first.purchaseReference ?? first.reference,
+    customer: { name: `${first.customer.firstName} ${first.customer.lastName}`.trim(), email: first.customer.email, phone: first.customer.phone, company: first.customer.company },
+    lines: orders.map(order => ({ title: order.materialTitle, quantity: order.quantity, unit: order.unit, amountCents: order.amountCents - (order.pickupFeeCents ?? 0) })),
+    totalCents: orders.reduce((sum, order) => sum + order.amountCents, 0),
+    payment: PAYMENT_LABELS[first.paymentMethod ?? "card"],
+    fulfillment: location ? `Retrait : ${location.name}${fee ? " (avec transfert)" : ""}` : undefined,
+    crmPath: "/crm/demandes",
+  });
+}
+
+/**
+ * Paiement en ligne non abouti : la session Stripe est expirée (plus aucun
+ * paiement possible), les commandes en attente sont annulées et leur stock
+ * rendu — ou remis dans le panier du client s'il revient sur le site.
+ * Un paiement passé entre-temps est au contraire confirmé.
+ */
+async function settleCheckout(ctx: ActionCtx, provider: "recycapp" | "bennespro", sessionId: string, holderKey?: string) {
+  const key = stripeKeyForProvider(provider);
+  type Session = { status?: string; payment_status?: string; payment_intent?: string | null };
+  let session = await stripeRequest<Session>(`checkout/sessions/${sessionId}`, key);
+  if (session.status === "open") {
+    try { session = await stripeRequest<Session>(`checkout/sessions/${sessionId}/expire`, key, {}); }
+    catch { session = await stripeRequest<Session>(`checkout/sessions/${sessionId}`, key); }
+  }
+  const orders: Doc<"btOrders">[] = await ctx.runQuery(internal.batire.ordersByStripeSession, { stripeSessionId: sessionId });
+  if (session.payment_status === "paid") {
+    for (const order of orders) await ctx.runMutation(internal.batire.markOrderPaid, { orderId: order._id, stripePaymentIntentId: typeof session.payment_intent === "string" ? session.payment_intent : undefined });
+    return { paid: true };
+  }
+  if (session.status !== "expired") return { paid: false };
+  await ctx.runMutation(internal.batire.cancelPendingOrders, { sessionId, holderKey });
+  return { paid: false };
+}
+
+export const expirePendingCheckout = internalAction({
+  args: { provider: v.union(v.literal("recycapp"), v.literal("bennespro")), sessionId: v.string() },
+  handler: async (ctx, { provider, sessionId }) => { await settleCheckout(ctx, provider, sessionId); },
+});
+
+/** Retour « Annuler » depuis Stripe : la commande est abandonnée, les articles reviennent dans le panier. */
+export const abandonCheckout = action({
+  args: { provider: v.union(v.literal("recycapp"), v.literal("bennespro")), sessionId: v.string(), holderKey: v.optional(v.string()) },
+  handler: async (ctx, { provider, sessionId, holderKey }): Promise<{ paid: boolean }> => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) throw new ConvexError("Connectez-vous.");
+    const orders: Doc<"btOrders">[] = await ctx.runQuery(internal.batire.ordersByStripeSession, { stripeSessionId: sessionId });
+    if (!orders.length || orders.some(order => order.userId !== identity.subject)) throw new ConvexError("Commande introuvable.");
+    return await settleCheckout(ctx, provider, sessionId, holderKey);
+  },
+});
+
+export const cancelPendingOrders = internalMutation({
+  args: { sessionId: v.string(), holderKey: v.optional(v.string()) },
+  handler: async (ctx, { sessionId, holderKey }) => {
+    const now = Date.now();
+    const orders = await ctx.db.query("btOrders").withIndex("by_stripeSession", q => q.eq("stripeSessionId", sessionId)).collect();
+    let rehold = false;
+    for (const order of orders) {
+      if (order.status !== "en_attente") continue;
+      await ctx.db.patch(order._id, { status: "annulee", stockDeducted: false });
+      if (!order.stockDeducted) continue;
+      if (holderKey && /^[A-Za-z0-9_-]{16,80}$/.test(holderKey)) {
+        // Le client revient sur son panier : la quantité y reste bloquée.
+        const hold = await ctx.db.query("btCartHolds").withIndex("by_holder_material", q => q.eq("holderKey", holderKey).eq("materialId", order.materialId)).unique();
+        if (hold) await ctx.db.patch(hold._id, { quantity: hold.quantity + order.quantity, expiresAt: now + CART_HOLD_MS });
+        else await ctx.db.insert("btCartHolds", { holderKey, materialId: order.materialId, quantity: order.quantity, expiresAt: now + CART_HOLD_MS, createdAt: now });
+        rehold = true;
+      } else {
+        const material = await ctx.db.get(order.materialId);
+        if (material) await ctx.db.patch(material._id, { quantity: material.quantity + order.quantity, status: material.status === "vendu" ? "disponible" : material.status, updatedAt: now });
+      }
+    }
+    if (rehold && holderKey) await ctx.scheduler.runAt(now + CART_HOLD_MS + 1_000, internal.batireCart.expireCart, { holderKey });
+  },
+});
 
 /** Commande en attente de paiement : c'est elle qui fige prix et quantité. */
 export const createOrder = internalMutation({
@@ -954,8 +1121,6 @@ export const reserveMaterial = mutation({
   },
   handler: async (ctx, args): Promise<{ reference: string }> => {
     const identity = await requireUser(ctx);
-    const profile = await ctx.db.query("btDonorProfiles").withIndex("by_clerkId", q => q.eq("clerkId", identity.subject)).unique();
-    if (!profile?.customerType || profile.customerType === "particulier") throw new ConvexError("Le paiement au retrait est réservé aux professionnels et collectivités. Ajoutez le matériau au panier pour payer par carte.");
     const material = await ctx.db.get(args.materialId);
     const source = storageLocationId(material?.depot);
     if (!source) throw new ConvexError("Le dépôt de stockage doit être confirmé par l’équipe.");
@@ -974,11 +1139,12 @@ export const reserveMaterial = mutation({
         pickupLocation: args.pickupLocation,
         userId: identity.subject,
         paymentMethod: "cash",
-        pickupFeeCents: source !== args.pickupLocation ? PICKUP_TRANSFER_FEE_CENTS : 0,
+        pickupFeeCents: source !== args.pickupLocation ? transferFeeCents() : 0,
       },
       "reservee",
     );
     const { reference } = order;
+    await notifyTeamOfOrders(ctx, [order.orderId], "Réservation (espèces au retrait)");
     await ctx.scheduler.runAfter(0, internal.batireEmails.sendReservationConfirmation, {
       to: email,
       firstName: args.customer.firstName,
@@ -1012,14 +1178,19 @@ export const markOrderPaid = internalMutation({
     const order = await ctx.db.get(orderId);
     if (!order) throw new ConvexError("Commande introuvable.");
     if (order.status === "payee") return { alreadyPaid: true };
+    const paidOnline = order.status === "en_attente" && (order.paymentMethod ?? "card") === "card";
 
     await ctx.db.patch(orderId, {
       status: "payee",
       stripePaymentIntentId,
       paidAt: Date.now(),
     });
+    // Commande réglée : notre facture (HT / TTC) est émise d'office (étape « Payé »).
+    // Une erreur de facturation ne doit jamais bloquer l'encaissement : la facture reste générable à la main.
+    try { await ensureOrderInvoice(ctx, orderId); } catch (error) { console.error("Facture automatique impossible", orderId, error); }
+    // En parallèle, Stripe garde sa propre facture (comptabilité Stripe), sans l'envoyer au client.
+    await ctx.scheduler.runAfter(0, internal.batireStripeInvoices.issueOrderInvoice, { orderId });
 
-    await ensureOrderTransport(ctx, orderId);
     const material = await ctx.db.get(order.materialId);
     // Le reçu part de la mutation qui encaisse : c'est le seul endroit par
     // lequel passent le paiement en ligne comme l'encaissement au terminal.
@@ -1036,7 +1207,7 @@ export const markOrderPaid = internalMutation({
         ? pickupLocations[order.pickupLocation]
         : undefined,
     });
-    if (material) {
+    if (material && !order.stockDeducted) {
       const remaining = Math.max(0, material.quantity - order.quantity);
       await ctx.db.patch(order.materialId, {
         quantity: remaining,
@@ -1045,6 +1216,22 @@ export const markOrderPaid = internalMutation({
         status: remaining === 0 ? "vendu" : material.status,
         updatedAt: Date.now(),
       });
+    } else if (material && material.quantity <= 0 && material.status === "disponible") {
+      // Stock décompté au panier : le lot n'est « vendu » que si aucun panier ne le bloque encore.
+      const held = await ctx.db.query("btCartHolds").withIndex("by_material", q => q.eq("materialId", material._id)).first();
+      if (!held) await ctx.db.patch(material._id, { status: "vendu", updatedAt: Date.now() });
+    }
+    // Paiement en ligne (ou code promo) : l'équipe est prévenue une fois par commande.
+    if (paidOnline) {
+      const group = order.purchaseReference
+        ? await ctx.db.query("btOrders").withIndex("by_purchaseReference", q => q.eq("purchaseReference", order.purchaseReference)).collect()
+        : [order];
+      if (group.every(row => row._id === orderId || row.status === "payee" || row.status === "annulee")) {
+        const paidIds = group.filter(row => row.status !== "annulee").map(row => row._id);
+        await notifyTeamOfOrders(ctx, paidIds, "Paiement par carte (encaissé)");
+        // Notre facture (HT / TTC) part d'office au client, PDF joint.
+        await ctx.scheduler.runAfter(0, internal.batireInvoiceMail.emailOrderInvoices, { orderIds: paidIds });
+      }
     }
     return { alreadyPaid: false };
   },
@@ -1079,6 +1266,8 @@ export const startCheckout = action({
     }
 
     const identity = await ctx.auth.getUserIdentity();
+    if (!identity) throw new ConvexError("Connectez-vous pour finaliser votre commande.");
+    const stripeCustomer = await checkoutCustomer(ctx, secretKey, identity.subject, { ...args.customer, email });
     const order: {
       orderId: Id<"btOrders">;
       amountCents: number;
@@ -1090,20 +1279,22 @@ export const startCheckout = action({
       customer: { ...args.customer, email },
       channel: "boutique",
       pickupLocation: args.pickupLocation,
-      userId: identity?.subject,
+      userId: identity.subject,
     });
 
     const returnUrl = new URL(args.returnUrl);
     returnUrl.searchParams.set("order_id", order.orderId);
+    const vatRate = await vatTaxRate(secretKey);
     const session = await stripeRequest<{ id: string; url: string }>(
       "checkout/sessions",
       secretKey,
       {
+        ...(vatRate ? { "line_items[0][tax_rates][0]": vatRate } : {}),
         mode: "payment",
         success_url: `${returnUrl.toString()}&status=success&session_id={CHECKOUT_SESSION_ID}`,
         cancel_url: `${returnUrl.toString()}&status=cancelled`,
         locale: "fr",
-        customer_email: email,
+        customer: stripeCustomer,
         "line_items[0][quantity]": "1",
         "line_items[0][price_data][currency]": "eur",
         "line_items[0][price_data][unit_amount]": String(order.amountCents),
@@ -1113,6 +1304,10 @@ export const startCheckout = action({
         "metadata[source]": "batire-boutique",
         "payment_intent_data[metadata][orderId]": order.orderId,
         "payment_intent_data[metadata][source]": "batire-boutique",
+        "invoice_creation[enabled]": "true",
+        "invoice_creation[invoice_data][metadata][orderId]": order.orderId,
+        "invoice_creation[invoice_data][metadata][source]": "batire-boutique",
+        expires_at: String(Math.floor(Date.now() / 1000) + CHECKOUT_TTL_SECONDS),
       },
     );
 
@@ -1120,6 +1315,7 @@ export const startCheckout = action({
       orderId: order.orderId,
       stripeSessionId: session.id,
     });
+    await ctx.scheduler.runAfter((CHECKOUT_TTL_SECONDS + 120) * 1000, internal.batire.expirePendingCheckout, { provider: stripeProviderForCategory(material.category), sessionId: session.id });
     return { checkoutUrl: session.url, orderId: order.orderId };
   },
 });
@@ -1171,7 +1367,7 @@ export const materialForCheckout = internalQuery({
 export const createCartOrders = internalMutation({
   args: {
     items: v.array(v.object({ materialId: v.id("btMaterials"), quantity: v.number(), pickupLocation: pickupLocationValidator })),
-    customer: customerValidator, userId: v.string(),
+    customer: customerValidator, userId: v.string(), promoCode: v.optional(v.string()), holderKey: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     if (!args.items.length || args.items.length > 50) throw new ConvexError("Le panier doit contenir de 1 à 50 matériaux.");
@@ -1184,11 +1380,15 @@ export const createCartOrders = internalMutation({
       if (!material || !Number.isFinite(item.quantity) || item.quantity <= 0) throw new ConvexError("Matériau ou quantité invalide.");
       const source = storageLocationId(material.depot);
       if (!source) throw new ConvexError(`Le dépôt de stockage de « ${material.title} » doit être confirmé par l’équipe avant le paiement.`);
-      const fee: number = source !== item.pickupLocation && !feeCharged ? PICKUP_TRANSFER_FEE_CENTS : 0;
+      const fee: number = source !== item.pickupLocation && !feeCharged ? transferFeeCents() : 0;
       const suffix = index < 26 ? String.fromCharCode(65 + index) : `A${String.fromCharCode(65 + index - 26)}`;
-      const order = await insertOrder(ctx, { ...item, customer: args.customer, userId: args.userId, channel: "boutique", pickupFeeCents: fee, purchaseReference, pickupReference: `${purchaseReference}-${suffix}` }, "en_attente");
+      const order = await insertOrder(ctx, { ...item, customer: args.customer, userId: args.userId, channel: "boutique", pickupFeeCents: fee, purchaseReference, pickupReference: `${purchaseReference}-${suffix}`, holderKey: args.holderKey }, "en_attente");
       feeCharged ||= fee > 0;
       orders.push({ ...order, quantity: item.quantity });
+    }
+    if (args.promoCode) {
+      const discounts = await applyPromoCode(ctx, args.promoCode, orders, purchaseReference);
+      for (const order of orders) order.amountCents -= discounts.get(order.orderId) ?? 0;
     }
     return orders;
   },
@@ -1200,8 +1400,10 @@ export const startCartCheckout = action({
     customer: customerValidator,
     pickupLocation: v.optional(pickupLocationValidator),
     returnUrl: v.string(),
+    promoCode: v.optional(v.string()),
+    holderKey: v.optional(v.string()),
   },
-  handler: async (ctx, args): Promise<{ checkouts: Array<{ provider: "recycapp" | "bennespro"; checkoutUrl: string }> }> => {
+  handler: async (ctx, args): Promise<{ checkouts: Array<{ provider: "recycapp" | "bennespro"; checkoutUrl: string; sessionId: string }>; freeReference?: string }> => {
     if (!args.items.length || args.items.length > 50) throw new ConvexError("Le panier doit contenir de 1 à 50 matériaux.");
     const email = args.customer.email.trim().toLowerCase();
     if (!/^\S+@\S+\.\S+$/.test(email) || !args.customer.firstName.trim() || !args.customer.lastName.trim()) throw new ConvexError("Indiquez vos coordonnées complètes.");
@@ -1219,15 +1421,21 @@ export const startCartCheckout = action({
     if (groups.size > 1) {
       throw new ConvexError("Votre panier contient des articles de vendeurs différents. Finalisez d'abord le panier en cours, puis créez un second panier pour les autres articles.");
     }
-    const checkouts: Array<{ provider: "recycapp" | "bennespro"; checkoutUrl: string }> = [];
+    const checkouts: Array<{ provider: "recycapp" | "bennespro"; checkoutUrl: string; sessionId: string }> = [];
     for (const [provider, items] of groups) {
       const orders: Array<{ orderId: Id<"btOrders">; amountCents: number; pickupFeeCents: number; title: string; unit: string; quantity: number }> = await ctx.runMutation(internal.batire.createCartOrders, {
-        items: items.map(item => ({ materialId: item.materialId, quantity: item.quantity, pickupLocation: item.pickupLocation! })), customer: { ...args.customer, email }, userId: identity.subject,
+        items: items.map(item => ({ materialId: item.materialId, quantity: item.quantity, pickupLocation: item.pickupLocation! })), customer: { ...args.customer, email }, userId: identity.subject, promoCode: args.promoCode, holderKey: args.holderKey,
       });
+      // Code promo couvrant tout le panier : rien à encaisser, la commande est réglée.
+      if (orders.every(order => order.amountCents <= 0)) {
+        for (const order of orders) await ctx.runMutation(internal.batire.markOrderPaid, { orderId: order.orderId });
+        const reference = await ctx.runQuery(internal.batire.purchaseReferenceOf, { orderId: orders[0]!.orderId });
+        return { checkouts: [], freeReference: reference };
+      }
       const returnUrl = new URL(args.returnUrl);
       returnUrl.searchParams.set("provider", provider);
-      const body: Record<string, string> = { mode: "payment", success_url: `${returnUrl.toString()}&session_id={CHECKOUT_SESSION_ID}`, cancel_url: `${returnUrl.toString()}&status=cancelled`, locale: "fr", customer_email: email, "metadata[source]": "batire-cart", "metadata[orderIds]": orders.map((order) => order.orderId).join(",") };
-      orders.forEach((order, index) => {
+      const body: Record<string, string> = { mode: "payment", success_url: `${returnUrl.toString()}&session_id={CHECKOUT_SESSION_ID}`, cancel_url: `${returnUrl.toString()}&status=cancelled`, locale: "fr", customer: await checkoutCustomer(ctx, stripeKeyForCategory(items[0]!.category), identity.subject, { ...args.customer, email }), "metadata[source]": "batire-cart", "metadata[orderIds]": orders.map((order) => order.orderId).join(","), "invoice_creation[enabled]": "true", "invoice_creation[invoice_data][metadata][source]": "batire-cart", expires_at: String(Math.floor(Date.now() / 1000) + CHECKOUT_TTL_SECONDS) };
+      orders.filter(order => order.amountCents - order.pickupFeeCents > 0).forEach((order, index) => {
         body[`line_items[${index}][quantity]`] = "1";
         body[`line_items[${index}][price_data][currency]`] = "eur";
         body[`line_items[${index}][price_data][unit_amount]`] = String(order.amountCents - order.pickupFeeCents);
@@ -1236,15 +1444,18 @@ export const startCartCheckout = action({
       });
       const pickupFee = orders.find((order) => order.pickupFeeCents > 0)?.pickupFeeCents;
       if (pickupFee) {
-        const index = orders.length;
+        const index = orders.filter(order => order.amountCents - order.pickupFeeCents > 0).length;
         body[`line_items[${index}][quantity]`] = "1";
         body[`line_items[${index}][price_data][currency]`] = "eur";
         body[`line_items[${index}][price_data][unit_amount]`] = String(pickupFee);
         body[`line_items[${index}][price_data][product_data][name]`] = "Transfert vers le lieu de retrait";
       }
+      withVat(body, await vatTaxRate(stripeKeyForCategory(items[0]!.category)));
       const session = await stripeRequest<{ id: string; url: string }>("checkout/sessions", stripeKeyForCategory(items[0]!.category), body);
       for (const order of orders) await ctx.runMutation(internal.batire.attachStripeSession, { orderId: order.orderId, stripeSessionId: session.id });
-      checkouts.push({ provider, checkoutUrl: session.url });
+      // Non payé dans le délai : session expirée chez Stripe, commande annulée, stock rendu.
+      await ctx.scheduler.runAfter((CHECKOUT_TTL_SECONDS + 120) * 1000, internal.batire.expirePendingCheckout, { provider, sessionId: session.id });
+      checkouts.push({ provider, checkoutUrl: session.url, sessionId: session.id });
     }
     return { checkouts };
   },
@@ -1256,12 +1467,15 @@ export const requestOfflineCart = mutation({
     items: v.array(v.object({ materialId: v.id("btMaterials"), quantity: v.number(), pickupLocation: pickupLocationValidator })),
     customer: customerValidator,
     paymentMethod: v.union(v.literal("cash"), v.literal("bank_transfer")),
+    promoCode: v.optional(v.string()),
+    holderKey: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const identity = await requireUser(ctx);
     const profile = await ctx.db.query("btDonorProfiles").withIndex("by_clerkId", q => q.eq("clerkId", identity.subject)).unique();
     const customerType = profile?.customerType ?? "particulier";
-    if (customerType === "particulier" || (args.paymentMethod === "bank_transfer" && customerType !== "collectivite")) throw new ConvexError("Ce moyen de paiement n’est pas disponible pour votre type de client.");
+    // Carte et espèces pour tous ; virement réservé aux associations, collectivités et personnes publiques.
+    if (args.paymentMethod === "bank_transfer" && customerType !== "collectivite") throw new ConvexError("Le virement est réservé aux associations et collectivités (sauf livraison).");
     const email = args.customer.email.trim().toLowerCase();
     if (!/^\S+@\S+\.\S+$/.test(email) || !args.customer.firstName.trim() || !args.customer.lastName.trim()) throw new ConvexError("Indiquez vos coordonnées complètes.");
     if (!args.items.length || args.items.length > 50 || new Set(args.items.map(item => item.materialId)).size !== args.items.length) throw new ConvexError("Panier invalide.");
@@ -1269,6 +1483,7 @@ export const requestOfflineCart = mutation({
     let provider: "recycapp" | "bennespro" | undefined;
     let feeCharged = false;
     let amountCents = 0;
+    const created: Array<{ orderId: Id<"btOrders">; amountCents: number; pickupFeeCents: number }> = [];
     for (const [index, item] of args.items.entries()) {
       const material = await ctx.db.get(item.materialId);
       if (!material || !Number.isFinite(item.quantity) || item.quantity <= 0) throw new ConvexError("Matériau ou quantité invalide.");
@@ -1277,13 +1492,19 @@ export const requestOfflineCart = mutation({
       provider = itemProvider;
       const source = storageLocationId(material.depot);
       if (!source) throw new ConvexError(`Le dépôt de stockage de « ${material.title} » doit être confirmé par l’équipe.`);
-      const fee: number = source !== item.pickupLocation && !feeCharged ? PICKUP_TRANSFER_FEE_CENTS : 0;
+      const fee: number = source !== item.pickupLocation && !feeCharged ? transferFeeCents() : 0;
       const suffix = index < 26 ? String.fromCharCode(65 + index) : `A${String.fromCharCode(65 + index - 26)}`;
-      const order = await insertOrder(ctx, { ...item, customer: { ...args.customer, email }, userId: identity.subject, channel: "boutique", pickupFeeCents: fee, purchaseReference: reference, pickupReference: `${reference}-${suffix}`, paymentMethod: args.paymentMethod }, "reservee");
+      const order = await insertOrder(ctx, { ...item, customer: { ...args.customer, email }, userId: identity.subject, channel: "boutique", pickupFeeCents: fee, purchaseReference: reference, pickupReference: `${reference}-${suffix}`, paymentMethod: args.paymentMethod, holderKey: args.holderKey }, "reservee");
       amountCents += order.amountCents;
+      created.push(order);
       feeCharged ||= fee > 0;
     }
+    if (args.promoCode) {
+      const discounts = await applyPromoCode(ctx, args.promoCode, created, reference);
+      for (const discount of discounts.values()) amountCents -= discount;
+    }
     await ctx.scheduler.runAfter(0, internal.batireEmails.sendOfflineCartConfirmation, { to: email, reference, paymentMethod: args.paymentMethod, amountCents });
+    await notifyTeamOfOrders(ctx, created.map(order => order.orderId), args.paymentMethod === "cash" ? "Réservation · espèces au retrait" : "Réservation · virement bancaire");
     return { reference };
   },
 });
@@ -1296,6 +1517,25 @@ export const confirmOfflinePayment = mutation({
     const order = await ctx.db.get(orderId);
     if (!order || !order.paymentMethod || order.paymentMethod === "card" || !["reservee", "en_attente"].includes(order.status)) throw new ConvexError("Paiement différé introuvable ou déjà enregistré.");
     await ctx.runMutation(internal.batire.markOrderPaid, { orderId });
+  },
+});
+
+/**
+ * Webhook Stripe (paiement Checkout Bâtire) : la commande est confirmée même
+ * si le client ferme l'onglet avant de revenir sur le site. Session relue
+ * chez Stripe ; `markOrderPaid` est idempotent (le retour navigateur peut
+ * passer avant ou après).
+ */
+export const confirmSessionFromWebhook = internalAction({
+  args: { provider: v.union(v.literal("recycapp"), v.literal("bennespro")), sessionId: v.string() },
+  handler: async (ctx, { provider, sessionId }) => {
+    const orders: Doc<"btOrders">[] = await ctx.runQuery(internal.batire.ordersByStripeSession, { stripeSessionId: sessionId });
+    if (!orders.length) return;
+    const session = await stripeRequest<{ payment_status?: string; payment_intent?: string | null }>(`checkout/sessions/${sessionId}`, stripeKeyForProvider(provider));
+    if (session.payment_status !== "paid") return;
+    for (const order of orders) {
+      await ctx.runMutation(internal.batire.markOrderPaid, { orderId: order._id, stripePaymentIntentId: typeof session.payment_intent === "string" ? session.payment_intent : undefined });
+    }
   },
 });
 
@@ -1387,17 +1627,23 @@ export const requestHomeDelivery = mutation({
     items: v.array(v.object({ materialId: v.id("btMaterials"), quantity: v.number() })),
     customer: customerValidator,
     address: v.string(),
+    paymentMethod: v.optional(v.union(v.literal("card"), v.literal("cash"), v.literal("bank_transfer"))),
+    holderKey: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     if (!args.items.length || !args.address.trim()) throw new ConvexError("Indiquez les articles et l'adresse de livraison.");
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) throw new ConvexError("Connectez-vous pour demander une livraison.");
+    await requireBillingAddress(ctx, identity.subject);
+    // Devis de livraison : rien n'est vendu à ce stade, le stock bloqué par le panier est rendu.
+    const holds = args.holderKey ? await ctx.db.query("btCartHolds").withIndex("by_holder", q => q.eq("holderKey", args.holderKey!)).collect() : [];
+    for (const hold of holds) await releaseHold(ctx, hold);
     const items = [] as Array<{ materialId: Id<"btMaterials">; title: string; quantity: number; unit: Doc<"btMaterials">["unit"] }>;
     for (const line of args.items) {
       const material = await ctx.db.get(line.materialId);
       if (!material || material.status !== "disponible" || line.quantity <= 0 || line.quantity > material.quantity) throw new ConvexError("Un article demandé n'est plus disponible.");
       items.push({ materialId: material._id, title: material.title, quantity: line.quantity, unit: material.unit });
     }
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) throw new ConvexError("Connectez-vous pour demander une livraison.");
     const count = await ctx.db.query("btRequests").take(500);
     const reference = `BTD${String(count.length + 1).padStart(5, "0")}`;
     await ctx.db.insert("btRequests", {
@@ -1406,10 +1652,20 @@ export const requestHomeDelivery = mutation({
       customer: { ...args.customer, email: args.customer.email.trim().toLowerCase(), phone: args.customer.phone ?? "" },
       items,
       message: `Livraison à domicile demandée : ${args.address.trim()}`,
+      paymentMethod: args.paymentMethod,
       outcome: "nouveau",
       userId: identity?.subject,
       createdAt: Date.now(),
       updatedAt: Date.now(),
+    });
+    await ctx.scheduler.runAfter(0, internal.batireEmails.sendTeamNewRequest, {
+      kind: "Demande de devis livraison",
+      reference,
+      customer: { name: `${args.customer.firstName} ${args.customer.lastName}`.trim(), email: args.customer.email.trim().toLowerCase(), phone: args.customer.phone, company: args.customer.company },
+      lines: items.map(item => ({ title: item.title, quantity: item.quantity, unit: item.unit })),
+      payment: args.paymentMethod ? PAYMENT_LABELS[args.paymentMethod] : undefined,
+      fulfillment: `Livraison à domicile · ${args.address.trim()}`,
+      crmPath: "/crm/demandes?vue=livraisons",
     });
     return { reference };
   },
@@ -3145,6 +3401,46 @@ export const listThreads = query({
   },
 });
 
+/** Fil d'une demande de retrait : le client (compte Clerk, sinon la commande) et le matériau. */
+const orderThreadClientId = (order: Doc<"btOrders">) => order.userId ?? `order:${order._id}`;
+
+export const orderMessages = query({
+  args: { orderId: v.id("btOrders") },
+  handler: async (ctx, { orderId }) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "read");
+    const order = await ctx.db.get(orderId);
+    if (!order) return [];
+    const messages = await ctx.db.query("btMessages").withIndex("by_client", q => q.eq("clientId", orderThreadClientId(order))).take(500);
+    return messages.filter(message => message.materialId === order.materialId).sort((a, b) => a.createdAt - b.createdAt);
+  },
+});
+
+/** Message de l'équipe au client d'une demande : enregistré dans son fil et envoyé par email. */
+export const sendOrderMessage = mutation({
+  args: { orderId: v.id("btOrders"), body: v.string() },
+  handler: async (ctx, args) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "update");
+    const identity = await requireUser(ctx);
+    const body = args.body.trim();
+    if (!body) throw new ConvexError("Le message est vide.");
+    if (body.length > 5000) throw new ConvexError("Message trop long (5 000 caractères maximum).");
+    const order = await ctx.db.get(args.orderId);
+    if (!order) throw new ConvexError("Demande introuvable.");
+    const clientId = orderThreadClientId(order);
+    const clientName = `${order.customer.firstName} ${order.customer.lastName}`.trim();
+    // Les messages du client restés sans réponse sont lus dès que l'équipe répond.
+    for (const message of await ctx.db.query("btMessages").withIndex("by_client", q => q.eq("clientId", clientId)).take(500)) {
+      if (!message.fromStaff && !message.readByStaff && message.materialId === order.materialId) await ctx.db.patch(message._id, { readByStaff: true });
+    }
+    const messageId = await ctx.db.insert("btMessages", {
+      materialId: order.materialId, materialTitle: order.materialTitle, clientId, clientName, clientEmail: order.customer.email,
+      body, fromStaff: true, authorName: formatUserName(identity), readByStaff: true, readByClient: false, createdAt: Date.now(),
+    });
+    await ctx.scheduler.runAfter(0, internal.batireEmails.sendNewMessage, { to: order.customer.email, name: clientName, materialTitle: `${order.materialTitle} (demande ${order.pickupReference ?? order.reference})`, body });
+    return messageId;
+  },
+});
+
 export const markThreadRead = mutation({
   args: { clientId: v.string() },
   handler: async (ctx, { clientId }) => {
@@ -3229,6 +3525,7 @@ export const importMaterials = mutation({
         unit: unit as never,
         quantity: Math.max(0, Number(row.quantity) || 0),
         price: Math.max(0, Number(row.price) || 0),
+        priceHt: priceHtOf(Math.max(0, Number(row.price) || 0)),
         brand: row.brand?.trim() || undefined,
         material: row.material?.trim() || undefined,
         depot: row.depot?.trim() || undefined,
@@ -3287,7 +3584,7 @@ export const migrateConditionsToLeboncoin = internalMutation({
 
 async function pickupTracking(ctx: QueryCtx | MutationCtx, order: Doc<"btOrders">) {
   const transfer = await ctx.db.query("mlRequests").withIndex("by_orderId", q => q.eq("orderId", order._id)).first();
-  const status = order.status === "annulee" ? "cancelled" : order.status === "en_attente" ? "payment" : order.collectedAt ? "collected" : order.readyAt ? "ready" : transfer?.status === "annulee" ? "incident" : transfer?.status === "receptionnee" ? "preparing" : transfer?.status === "en_transit" ? "transit" : transfer ? (transfer.scheduledDate ? "scheduled" : "waiting") : "preparing";
+  const status = order.status === "annulee" || order.lostAt ? "cancelled" : order.status === "en_attente" ? "payment" : order.collectedAt ? "collected" : order.readyAt && (order.customerNotifiedAt || !order.availableFrom) ? "ready" : transfer?.status === "annulee" ? "incident" : transfer?.status === "receptionnee" ? "preparing" : transfer?.status === "en_transit" ? "transit" : transfer ? (transfer.scheduledDate ? "scheduled" : "waiting") : "preparing";
   return { status, scheduledDate: transfer?.scheduledDate, receivedQuantity: transfer?.receivedQuantity, receivedAt: transfer?.receivedAt };
 }
 
@@ -3298,12 +3595,44 @@ export const pickupOperations = query({
     return {
       orders: await Promise.all(orders.filter(o => o.pickupLocation && (["payee", "reservee"].includes(o.status) || (o.status === "en_attente" && o.paymentMethod === "bank_transfer"))).map(async order => {
         const transfer = await ctx.db.query("mlRequests").withIndex("by_orderId", q => q.eq("orderId", order._id)).first();
+        const material = await ctx.db.get(order.materialId);
+        const source = storageLocationId(order.logisticsSourceDepot ?? material?.depot);
+        // Dates des étapes Meslogistic, retrouvées dans le journal de la demande de transit.
+        const events = transfer ? await ctx.db.query("mlEvents").withIndex("by_requestId", q => q.eq("requestId", transfer._id)).order("desc").take(100) : [];
+        const lastEvent = (test: (message: string) => boolean) => { const found = events.find(event => test(event.message)); return found ? { at: found.createdAt as number | undefined, by: found.actor as string | undefined } : undefined; };
+        const shuttle = transfer?.shuttleId ? await ctx.db.get(transfer.shuttleId) : null;
+        const firstEvent = events[events.length - 1];
+        const pickup = order.pickupLocation === "usine_agile" ? "recyclerie_pays_de_bray" : order.pickupLocation;
         return {
           ...order,
           fulfillment: await pickupTracking(ctx, order),
           /** Lieu de stockage d'origine : sans transfert, le client retire au même endroit. */
-          sourceLocation: storageLocationId(order.logisticsSourceDepot),
+          sourceLocation: source,
+          sourceLocationName: source ? pickupLocations[source].name : order.logisticsSourceDepot ?? material?.depot,
+          pickupLocationName: order.pickupLocation ? pickupLocations[order.pickupLocation].name : undefined,
+          /** Le client retire ailleurs que sur le lieu de stockage : un enlèvement est à organiser. */
+          relayRequested: Boolean(pickup && source && pickup !== source),
+          material: material ? {
+            photoUrls: (await Promise.all(material.photos.slice(0, 6).map(photo => ctx.storage.getUrl(photo)))).filter((url): url is string => Boolean(url)),
+            description: material.description, category: material.category, family: material.family, subcategory: material.subcategory,
+            condition: material.condition, brand: material.brand, modelReference: material.modelReference, material: material.material, color: material.color,
+            packaging: material.packaging, lengthCm: material.lengthCm, widthCm: material.widthCm, heightCm: material.heightCm, thicknessMm: material.thicknessMm, weightKg: material.weightKg,
+            depot: material.depot, location: material.location, status: material.status,
+          } : null,
           transfer: transfer ? { _id: transfer._id, status: transfer.status, origin: transfer.origin, destination: transfer.destination, scheduledDate: transfer.scheduledDate, dueDate: transfer.dueDate, receivedQuantity: transfer.receivedQuantity } : null,
+          /** Étapes du transit (date et auteur), pour la checklist de gestion. */
+          transitSteps: transfer ? {
+            requested: { at: transfer.createdAt, by: firstEvent?.actor as string | undefined },
+            // Une étape est faite d'après le statut du transit ; la date vient du journal,
+            // quel que soit le flux Meslogistic qui l'a écrit (ancien ou navettes v2).
+            // Trajet d'un salarié : la navette n'est assignée qu'une fois le transfert accepté par le conducteur.
+            assigned: (transfer.shuttleId && transfer.driverDecision !== "a_confirmer" && transfer.driverDecision !== "proposee") || transfer.status === "en_transit" || transfer.status === "receptionnee" ? lastEvent(message => /^(Ajoutée|Affecté) à la navette/.test(message) || /^Accepté par /.test(message) || message.endsWith("· assign")) ?? { at: undefined, by: undefined } : undefined,
+            /** Proposé au conducteur d'un trajet Mes Outils, qui n'a pas encore accepté. */
+            awaitingDriver: transfer.shuttleId && transfer.status === "a_preparer" && (transfer.driverDecision === "a_confirmer" || transfer.driverDecision === "proposee") ? shuttle?.driverName ?? "le conducteur" : undefined,
+            transit: transfer.status === "en_transit" || transfer.status === "receptionnee" ? lastEvent(message => /^(En transit|Objets en transit)/.test(message) || message.endsWith("· depart")) ?? { at: shuttle?.departedAt, by: undefined } : undefined,
+            arrived: transfer.status === "receptionnee" ? lastEvent(message => /^(Livrée|Objets réceptionnés)/.test(message) || message.includes("· receive")) ?? { at: transfer.receivedAt, by: undefined } : undefined,
+            shuttleName: shuttle?.name,
+          } : null,
         };
       })),
     };
@@ -3319,7 +3648,7 @@ export const createPickupShuttle = mutation({
 });
 
 export const updatePickup = mutation({
-  args: { orderId: v.id("btOrders"), step: v.union(v.literal("assign"), v.literal("depart"), v.literal("receive"), v.literal("ready"), v.literal("collect")), shuttleId: v.optional(v.id("mlShuttles")), receivedQuantity: v.optional(v.number()), pickupHours: v.optional(v.string()), expectedTransferUpdatedAt: v.optional(v.number()) },
+  args: { orderId: v.id("btOrders"), step: v.union(v.literal("assign"), v.literal("depart"), v.literal("receive"), v.literal("ready"), v.literal("notify"), v.literal("collect")), shuttleId: v.optional(v.id("mlShuttles")), receivedQuantity: v.optional(v.number()), pickupHours: v.optional(v.string()), availableFrom: v.optional(v.string()), expectedTransferUpdatedAt: v.optional(v.number()) },
   handler: async (ctx, args) => {
     await requireCrmPermission(ctx, ["assign", "depart", "receive"].includes(args.step) ? "meslogistic:demandes" : PAGE_DEMANDES, "update");
     const order = await ctx.db.get(args.orderId);
@@ -3327,6 +3656,7 @@ export const updatePickup = mutation({
     const transfer = await ctx.db.query("mlRequests").withIndex("by_orderId", q => q.eq("orderId", order._id)).first();
     const now = Date.now();
     if (order.collectedAt) throw new ConvexError("Ce retrait a déjà été remis.");
+    if (order.lostAt) throw new ConvexError("Cette demande est marquée perdue.");
     if (["assign", "depart", "receive"].includes(args.step)) {
       if (!transfer || order.readyAt || transfer.updatedAt !== args.expectedTransferUpdatedAt) throw new ConvexError("Le transfert a changé. Actualisez la fiche.");
       const patch: Partial<Doc<"mlRequests">> = { updatedAt: Math.max(now, transfer.updatedAt + 1) };
@@ -3347,17 +3677,58 @@ export const updatePickup = mutation({
       const actor = await requireUser(ctx);
       await ctx.db.insert("mlEvents", { requestId: transfer._id, actor: actor.name ?? actor.subject, message: `Retrait ${order.pickupReference ?? order.reference} · ${args.step}${args.step === "receive" ? ` · ${args.receivedQuantity}/${transfer.quantity} reçus` : ""}`, createdAt: now });
     } else if (args.step === "ready") {
-      if (order.readyAt) return;
+      // « Disponible » enregistre seulement la date : le client est prévenu à part (étape « notify »).
       if (transfer && transfer.status !== "receptionnee") throw new ConvexError("Réceptionnez la totalité du lot avant de le déclarer prêt.");
-      // Sans transfert, le lot est déjà sur place : les horaires d'ouverture suffisent.
-      const hours = args.pickupHours?.trim() || (transfer ? "" : "Aux horaires d’ouverture du lieu de retrait");
-      if (!hours || hours.length > 500) throw new ConvexError("Indiquez la date et l’heure de retrait pour la notification.");
-      await ctx.db.patch(order._id, { readyAt: now, pickupHours: hours });
-      await ctx.scheduler.runAfter(0, internal.batireEmails.sendPickupReady, { to: order.customer.email, reference: order.pickupReference ?? order.reference, title: order.materialTitle, quantity: order.quantity, unit: order.unit, location: pickupLocations[order.pickupLocation], hours });
+      if (!args.availableFrom || !/^\d{4}-\d{2}-\d{2}$/.test(args.availableFrom) || !Number.isFinite(Date.parse(args.availableFrom)) || new Date(args.availableFrom).toISOString().slice(0, 10) !== args.availableFrom) throw new ConvexError("Indiquez la date de disponibilité.");
+      if (order.readyAt && order.availableFrom === args.availableFrom) return;
+      await ctx.db.patch(order._id, { readyAt: order.readyAt ?? now, availableFrom: args.availableFrom });
+    } else if (args.step === "notify") {
+      if (!order.readyAt || !order.availableFrom) throw new ConvexError("Indiquez d’abord la date de disponibilité.");
+      const hours = args.pickupHours?.trim() ?? "";
+      if (!hours || hours.length > 500) throw new ConvexError("Indiquez les horaires d’ouverture du lieu de retrait.");
+      const date = new Date(`${order.availableFrom}T12:00:00`).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", year: "numeric", timeZone: "Europe/Paris" });
+      await ctx.db.patch(order._id, { pickupHours: hours, customerNotifiedAt: now });
+      await ctx.scheduler.runAfter(0, internal.batireEmails.sendPickupReady, { to: order.customer.email, reference: order.pickupReference ?? order.reference, title: order.materialTitle, quantity: order.quantity, unit: order.unit, location: pickupLocations[order.pickupLocation], hours, availableFrom: date });
     } else {
       if (!order.readyAt) throw new ConvexError("Confirmez d’abord que le lot est prêt.");
       if ((order.paymentMethod === "cash" || order.paymentMethod === "bank_transfer") && order.status !== "payee") throw new ConvexError("Enregistrez le paiement avant la remise.");
       await ctx.db.patch(order._id, { collectedAt: now });
+      // Demande gagnée : le client est invité à donner son avis (une fois par commande).
+      const siblings = order.purchaseReference ? await ctx.db.query("btOrders").withIndex("by_purchaseReference", q => q.eq("purchaseReference", order.purchaseReference)).collect() : [order];
+      if (!siblings.some(row => row.satisfactionSentAt)) {
+        await ctx.db.patch(order._id, { satisfactionSentAt: now });
+        await ctx.scheduler.runAfter(60 * 60_000, internal.batireEmails.sendSatisfactionRequest, { to: order.customer.email, firstName: order.customer.firstName, reference: order.purchaseReference ?? order.pickupReference ?? order.reference });
+      }
+    }
+  },
+});
+
+/**
+ * Demande perdue : elle quitte les demandes en cours. Un transit pas encore
+ * parti est annulé dans Meslogistic ; une commande réglée peut rendre sa
+ * quantité au stock (une réservation n'a jamais décompté le stock).
+ */
+export const markPickupLost = mutation({
+  args: { orderId: v.id("btOrders"), reason: v.string(), restock: v.boolean() },
+  handler: async (ctx, args) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "update");
+    const actor = await requireUser(ctx);
+    const reason = args.reason.trim();
+    if (!reason || reason.length > 500) throw new ConvexError("Indiquez la raison (500 caractères maximum).");
+    const order = await ctx.db.get(args.orderId);
+    if (!order) throw new ConvexError("Demande introuvable.");
+    if (order.collectedAt) throw new ConvexError("Ce retrait a déjà été remis au client.");
+    if (order.lostAt) return;
+    const now = Date.now();
+    await ctx.db.patch(order._id, { lostAt: now, lostReason: reason });
+    const transfer = await ctx.db.query("mlRequests").withIndex("by_orderId", q => q.eq("orderId", order._id)).first();
+    if (transfer && transfer.status === "a_preparer") {
+      await ctx.db.patch(transfer._id, { status: "annulee", updatedAt: Math.max(now, transfer.updatedAt + 1) });
+      await ctx.db.insert("mlEvents", { requestId: transfer._id, actor: actor.name ?? actor.subject, message: `Demande Bâtire ${order.pickupReference ?? order.reference} perdue · ${reason}`, createdAt: now });
+    }
+    if (order.status === "payee" ? args.restock : order.stockDeducted) {
+      const material = await ctx.db.get(order.materialId);
+      if (material) await ctx.db.patch(material._id, { quantity: material.quantity + order.quantity, status: material.status === "vendu" ? "disponible" : material.status, updatedAt: now });
     }
   },
 });
@@ -3368,7 +3739,7 @@ export const updatePickup = mutation({
  * avec son échéance (date à laquelle le lot doit être arrivé).
  */
 export const requestPickupTransfer = mutation({
-  args: { orderId: v.id("btOrders"), destination: pickupLocationValidator, dueDate: v.string() },
+  args: { orderId: v.id("btOrders"), destination: v.optional(pickupLocationValidator), dueDate: v.string() },
   handler: async (ctx, args) => {
     await requireCrmPermission(ctx, PAGE_DEMANDES, "update");
     const actor = await requireUser(ctx);
@@ -3380,11 +3751,919 @@ export const requestPickupTransfer = mutation({
     const material = await ctx.db.get(order.materialId);
     const source = storageLocationId(order.logisticsSourceDepot ?? material?.depot);
     if (!source) throw new ConvexError("Le lieu de stockage du matériau doit être confirmé avant le transit.");
-    const destination = args.destination === "usine_agile" ? "recyclerie_pays_de_bray" : args.destination;
+    const requested = args.destination ?? order.pickupLocation;
+    const destination = requested === "usine_agile" ? "recyclerie_pays_de_bray" : requested;
     if (destination === source) throw new ConvexError("Choisissez un lieu différent du lieu de stockage.");
     await ctx.db.patch(order._id, { pickupLocation: destination, logisticsSourceDepot: order.logisticsSourceDepot ?? material?.depot });
     const transferId = await ensureOrderTransport(ctx, order._id, { dueDate: args.dueDate, actor: actor.name ?? actor.subject });
     if (!transferId) throw new ConvexError("Le transit n’a pas pu être créé.");
     return transferId;
+  },
+});
+
+/** Coordonnées du client d'une demande Bâtire (onglet Client du CRM). */
+export const updateOrderCustomer = mutation({
+  args: { orderId: v.id("btOrders"), customer: v.object({ firstName: v.string(), lastName: v.string(), email: v.string(), phone: v.optional(v.string()), company: v.optional(v.string()) }) },
+  handler: async (ctx, { orderId, customer }) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "update");
+    const order = await ctx.db.get(orderId);
+    if (!order) throw new ConvexError("Demande introuvable.");
+    const clean = (value?: string) => value?.trim() || undefined;
+    const email = customer.email.trim().toLowerCase();
+    if (!customer.firstName.trim() && !customer.lastName.trim()) throw new ConvexError("Indiquez le nom du client.");
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new ConvexError("Adresse email invalide.");
+    if ([customer.firstName, customer.lastName, customer.email, customer.phone ?? "", customer.company ?? ""].some(value => value.length > 200)) throw new ConvexError("Valeur trop longue.");
+    await ctx.db.patch(orderId, { customer: { firstName: customer.firstName.trim(), lastName: customer.lastName.trim(), email, phone: clean(customer.phone), company: clean(customer.company) } });
+  },
+});
+
+export const orderForRefund = internalQuery({
+  args: { orderId: v.id("btOrders") },
+  handler: async (ctx, { orderId }) => {
+    const order = await ctx.db.get(orderId);
+    if (!order) return null;
+    const material = await ctx.db.get(order.materialId);
+    return { order, category: material?.category ?? "" };
+  },
+});
+
+/**
+ * Remboursement enregistré : la demande passe « perdue », le lot revient en
+ * stock et un enlèvement Meslogistic pas encore parti est annulé.
+ */
+export const markOrderRefunded = internalMutation({
+  args: {
+    orderId: v.id("btOrders"), stripeRefundId: v.optional(v.string()), refundedAmountCents: v.number(), refundedBy: v.optional(v.string()),
+    refundMethod: v.optional(v.union(v.literal("card"), v.literal("cash"), v.literal("bank_transfer"))), refundReason: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const order = await ctx.db.get(args.orderId);
+    if (!order) throw new ConvexError("Demande introuvable.");
+    if (order.refundedAt) throw new ConvexError("Cette demande a déjà été remboursée.");
+    const now = Date.now();
+    await ctx.db.patch(order._id, { stripeRefundId: args.stripeRefundId, refundedAt: now, refundedAmountCents: args.refundedAmountCents, refundedBy: args.refundedBy, refundMethod: args.refundMethod, refundReason: args.refundReason, ...(order.lostAt || order.collectedAt ? {} : { lostAt: now, lostReason: "Remboursée" }) });
+    // Avoir Stripe sur la facture de la demande (la facture reste juste comptablement).
+    await ctx.scheduler.runAfter(0, internal.batireStripeInvoices.creditOrderInvoice, { orderId: order._id });
+    // Le client est prévenu : le motif saisi dans le CRM figure dans l'e-mail.
+    await ctx.scheduler.runAfter(0, internal.batireEmails.sendRefundNotice, {
+      to: order.customer.email, firstName: order.customer.firstName, reference: order.pickupReference ?? order.purchaseReference ?? order.reference,
+      title: order.materialTitle, amountCents: args.refundedAmountCents, method: args.refundMethod ?? "card", reason: args.refundReason,
+    });
+    if (order.collectedAt) return;
+    if (!order.lostAt) {
+      const material = await ctx.db.get(order.materialId);
+      if (material) await ctx.db.patch(material._id, { quantity: material.quantity + order.quantity, status: material.status === "vendu" ? "disponible" : material.status, updatedAt: now });
+    }
+    const transfer = await ctx.db.query("mlRequests").withIndex("by_orderId", q => q.eq("orderId", order._id)).first();
+    if (transfer && transfer.status === "a_preparer") {
+      await ctx.db.patch(transfer._id, { status: "annulee", updatedAt: Math.max(now, transfer.updatedAt + 1) });
+      await ctx.db.insert("mlEvents", { requestId: transfer._id, actor: args.refundedBy ?? "Bâtire", message: `Demande Bâtire ${order.pickupReference ?? order.reference} remboursée`, createdAt: now });
+    }
+  },
+});
+
+/**
+ * Rembourse le montant de cette demande depuis le CRM.
+ *  - carte : remboursement Stripe sur la carte du client. Une commande panier
+ *    partage un seul paiement : on ne rend que la part de la demande. On
+ *    essaie la clé du compte vendeur, puis l'autre compte.
+ *  - espèces / virement : l'argent est rendu hors Stripe ; on l'enregistre.
+ * Dans tous les cas un avoir Stripe est émis sur la facture de la demande.
+ * Lot pas encore remis : il revient en stock. Lot déjà remis : retour client,
+ * le stock n'est pas touché.
+ */
+export const refundOrder = action({
+  args: { orderId: v.id("btOrders"), reason: v.optional(v.string()) },
+  handler: async (ctx, { orderId, reason }): Promise<{ refundId: string | null; amountCents: number }> => {
+    const access = await ctx.runQuery(api.permissions.myAccess, {});
+    if (!accessAllows(access, PAGE_DEMANDES, "update")) throw new ConvexError("Accès CRM insuffisant.");
+    const details = await ctx.runQuery(internal.batire.orderForRefund, { orderId });
+    if (!details) throw new ConvexError("Demande introuvable.");
+    const { order, category } = details;
+    if (order.stripeRefundId || order.refundedAt) throw new ConvexError("Cette demande a déjà été remboursée.");
+    if (order.status !== "payee") throw new ConvexError("Demande non réglée : il n'y a rien à rembourser.");
+    if (order.amountCents <= 0) throw new ConvexError("Demande gratuite (code promo) : il n'y a rien à rembourser.");
+    const refundReason = reason?.trim().slice(0, 300) || undefined;
+    const method = order.paymentMethod ?? "card";
+    if (method !== "card") {
+      await ctx.runMutation(internal.batire.markOrderRefunded, { orderId, refundedAmountCents: order.amountCents, refundedBy: access.email ?? undefined, refundMethod: method, refundReason });
+      return { refundId: null, amountCents: order.amountCents };
+    }
+    if (!order.stripePaymentIntentId) throw new ConvexError("Paiement carte sans référence Stripe : remboursement impossible depuis le CRM.");
+    const keys: string[] = [];
+    try { keys.push(stripeKeyForCategory(category)); } catch { /* clé absente : on tente l'autre compte */ }
+    for (const key of [env.RECYCAPP_STRIPE_SECRET_KEY, env.BENNESPRO_STRIPE_SECRET_KEY]) if (key && !keys.includes(key)) keys.push(key);
+    let refund: { id: string; amount: number } | null = null;
+    let lastError = "";
+    for (const secretKey of keys) {
+      try {
+        refund = await stripeRequest<{ id: string; amount: number }>("refunds", secretKey, {
+          payment_intent: order.stripePaymentIntentId,
+          amount: String(order.amountCents),
+          "metadata[orderId]": String(order._id),
+          "metadata[source]": "batire-crm-remboursement",
+          ...(refundReason ? { "metadata[motif]": refundReason } : {}),
+        });
+        break;
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : "Erreur Stripe.";
+        if (!/no such payment_intent/i.test(lastError)) break;
+      }
+    }
+    if (!refund) throw new ConvexError(lastError || "Stripe a refusé le remboursement.");
+    await ctx.runMutation(internal.batire.markOrderRefunded, { orderId, stripeRefundId: refund.id, refundedAmountCents: refund.amount, refundedBy: access.email ?? undefined, refundMethod: "card", refundReason });
+    return { refundId: refund.id, amountCents: refund.amount };
+  },
+});
+
+
+/* ------------------------------------------------------------------ */
+/* Devis Stripe (onglet Devis des demandes Bâtire)                     */
+/* ------------------------------------------------------------------ */
+
+const quoteLine = v.object({ label: v.string(), quantity: v.number(), unitAmountCents: v.number() });
+
+export function stripeKeyForProvider(provider: "recycapp" | "bennespro") {
+  const key = provider === "recycapp" ? env.RECYCAPP_STRIPE_SECRET_KEY : env.BENNESPRO_STRIPE_SECRET_KEY;
+  if (!key) throw new ConvexError("La clé Stripe de ce compte n'est pas configurée côté Convex.");
+  return key;
+}
+
+async function requireDemandesAction(ctx: { runQuery: (...args: any[]) => Promise<any> }) {
+  const access = await ctx.runQuery(api.permissions.myAccess, {});
+  if (!accessAllows(access, PAGE_DEMANDES, "update")) throw new ConvexError("Accès CRM insuffisant.");
+  return access as { email?: string | null };
+}
+
+/** Devis d'une demande, du plus récent au plus ancien, avec le lien du PDF. */
+export const orderQuotes = query({
+  args: { orderId: v.id("btOrders") },
+  handler: async (ctx, { orderId }) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "read");
+    const quotes = await ctx.db.query("btQuotes").withIndex("by_orderId", q => q.eq("orderId", orderId)).order("desc").collect();
+    return await Promise.all(quotes.map(async quote => ({ ...quote, pdfUrl: quote.pdfStorageId ? await ctx.storage.getUrl(quote.pdfStorageId) : null })));
+  },
+});
+
+export const quoteContext = internalQuery({
+  args: { orderId: v.id("btOrders") },
+  handler: async (ctx, { orderId }) => {
+    const order = await ctx.db.get(orderId);
+    if (!order) return null;
+    const material = await ctx.db.get(order.materialId);
+    const previous = await ctx.db.query("btQuotes").withIndex("by_orderId", q => q.eq("orderId", orderId)).order("desc").first();
+    return { order, category: material?.category ?? "", previousCustomerId: previous?.stripeCustomerId, previousProvider: previous?.provider };
+  },
+});
+
+export const quoteById = internalQuery({
+  args: { quoteId: v.id("btQuotes") },
+  handler: async (ctx, { quoteId }) => await ctx.db.get(quoteId),
+});
+
+export const insertQuote = internalMutation({
+  args: {
+    orderId: v.id("btOrders"), provider: v.union(v.literal("recycapp"), v.literal("bennespro")), lines: v.array(quoteLine), totalCents: v.number(),
+    note: v.optional(v.string()), expiresAt: v.number(), stripeCustomerId: v.string(), stripeQuoteId: v.string(), quoteNumber: v.optional(v.string()),
+    pdfStorageId: v.optional(v.id("_storage")), createdBy: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => await ctx.db.insert("btQuotes", { ...args, status: "ouvert", createdAt: Date.now() }),
+});
+
+export const patchQuote = internalMutation({
+  args: {
+    quoteId: v.id("btQuotes"),
+    patch: v.object({
+      status: v.optional(v.union(v.literal("ouvert"), v.literal("accepte"), v.literal("annule"))),
+      acceptedAt: v.optional(v.number()), canceledAt: v.optional(v.number()),
+      stripeInvoiceId: v.optional(v.string()), invoiceNumber: v.optional(v.string()), invoiceStatus: v.optional(v.string()),
+      invoiceUrl: v.optional(v.string()), invoicePdfUrl: v.optional(v.string()), invoiceSentAt: v.optional(v.number()), invoicePaidAt: v.optional(v.number()),
+    }),
+  },
+  handler: async (ctx, { quoteId, patch }) => { await ctx.db.patch(quoteId, patch); },
+});
+
+type StripeQuote = { id: string; number?: string | null; status: string; invoice?: string | { id: string } | null; amount_total?: number };
+type StripeInvoice = { id: string; number?: string | null; status?: string | null; hosted_invoice_url?: string | null; invoice_pdf?: string | null; status_transitions?: { paid_at?: number | null } };
+
+function invoicePatch(invoice: StripeInvoice) {
+  return {
+    stripeInvoiceId: invoice.id,
+    invoiceNumber: invoice.number ?? undefined,
+    invoiceStatus: invoice.status ?? undefined,
+    invoiceUrl: invoice.hosted_invoice_url ?? undefined,
+    invoicePdfUrl: invoice.invoice_pdf ?? undefined,
+    invoicePaidAt: invoice.status_transitions?.paid_at ? invoice.status_transitions.paid_at * 1000 : undefined,
+  };
+}
+
+/**
+ * Génère un devis Stripe : client Stripe (retrouvé par email), un produit
+ * par ligne, devis finalisé (numéroté) et PDF officiel gardé dans Convex.
+ * Facturation « envoi de facture » : à l'acceptation, Stripe crée une
+ * facture à régler sous `daysUntilDue` jours.
+ */
+export const createQuote = action({
+  args: { orderId: v.id("btOrders"), lines: v.array(quoteLine), note: v.optional(v.string()), validityDays: v.number(), daysUntilDue: v.number() },
+  handler: async (ctx, args): Promise<Id<"btQuotes">> => {
+    const access = await requireDemandesAction(ctx);
+    const details = await ctx.runQuery(internal.batire.quoteContext, { orderId: args.orderId });
+    if (!details) throw new ConvexError("Demande introuvable.");
+    const lines = args.lines.map(line => ({ label: line.label.trim(), quantity: line.quantity, unitAmountCents: Math.round(line.unitAmountCents) }));
+    if (lines.length === 0 || lines.length > 20) throw new ConvexError("Le devis doit compter entre 1 et 20 lignes.");
+    for (const line of lines) {
+      if (!line.label || line.label.length > 250) throw new ConvexError("Chaque ligne doit avoir un libellé (250 caractères max).");
+      if (!Number.isInteger(line.quantity) || line.quantity < 1 || line.quantity > 100000) throw new ConvexError("Quantité invalide (nombre entier ≥ 1).");
+      if (line.unitAmountCents < 0 || line.unitAmountCents > 100_000_000) throw new ConvexError("Prix unitaire invalide.");
+    }
+    const totalCents = lines.reduce((sum, line) => sum + line.quantity * line.unitAmountCents, 0);
+    if (totalCents <= 0) throw new ConvexError("Le total du devis doit être supérieur à 0 €.");
+    const validityDays = Math.min(365, Math.max(1, Math.round(args.validityDays)));
+    const daysUntilDue = Math.min(365, Math.max(0, Math.round(args.daysUntilDue)));
+    const note = args.note?.trim().slice(0, 500) || undefined;
+
+    const { order, category } = details;
+    const provider = details.previousProvider ?? stripeProviderForCategory(category);
+    const secretKey = stripeKeyForProvider(provider);
+    const customerName = [order.customer.firstName, order.customer.lastName].filter(Boolean).join(" ").trim();
+
+    let customerId = details.previousCustomerId as string | undefined;
+    if (!customerId) {
+      const found = await stripeRequest<{ data: { id: string }[] }>(`customers?limit=1&email=${encodeURIComponent(order.customer.email)}`, secretKey);
+      customerId = found.data[0]?.id;
+    }
+    if (!customerId) {
+      const created = await stripeRequest<{ id: string }>("customers", secretKey, {
+        email: order.customer.email,
+        name: order.customer.company || customerName || order.customer.email,
+        ...(order.customer.phone ? { phone: order.customer.phone } : {}),
+        "metadata[source]": "batire-crm",
+      });
+      customerId = created.id;
+    }
+
+    const body: Record<string, string> = {
+      customer: customerId,
+      collection_method: "send_invoice",
+      "invoice_settings[days_until_due]": String(daysUntilDue),
+      expires_at: String(Math.floor(Date.now() / 1000) + validityDays * 86400),
+      description: `Demande Bâtire #${order.pickupReference ?? order.reference}`,
+      "metadata[orderId]": String(order._id),
+      "metadata[source]": "batire-crm-devis",
+    };
+    if (note) body.footer = note;
+    for (const [index, line] of lines.entries()) {
+      const product = await stripeRequest<{ id: string }>("products", secretKey, { name: line.label, "metadata[source]": "batire-crm-devis" });
+      body[`line_items[${index}][quantity]`] = String(line.quantity);
+      body[`line_items[${index}][price_data][currency]`] = "eur";
+      body[`line_items[${index}][price_data][product]`] = product.id;
+      body[`line_items[${index}][price_data][unit_amount]`] = String(line.unitAmountCents);
+    }
+    withVat(body, await vatTaxRate(secretKey));
+    const draft = await stripeRequest<StripeQuote>("quotes", secretKey, body);
+    const quote = await stripeRequest<StripeQuote>(`quotes/${draft.id}/finalize`, secretKey, {});
+
+    let pdfStorageId: Id<"_storage"> | undefined;
+    try {
+      const response = await fetch(`https://files.stripe.com/v1/quotes/${quote.id}/pdf`, { headers: { Authorization: `Bearer ${secretKey}` } });
+      if (response.ok) pdfStorageId = await ctx.storage.store(new Blob([await response.arrayBuffer()], { type: "application/pdf" }));
+    } catch { /* PDF indisponible : le devis reste valable chez Stripe */ }
+
+    return await ctx.runMutation(internal.batire.insertQuote, {
+      orderId: order._id, provider, lines, totalCents, note, expiresAt: Date.now() + validityDays * 86400_000,
+      stripeCustomerId: customerId, stripeQuoteId: quote.id, quoteNumber: quote.number ?? undefined, pdfStorageId, createdBy: access.email ?? undefined,
+    });
+  },
+});
+
+/**
+ * Devis accepté par le client → Stripe le convertit en facture, que l'on
+ * finalise (numéro + PDF) et, si demandé, que Stripe envoie par email.
+ */
+export const acceptQuote = action({
+  args: { quoteId: v.id("btQuotes"), sendInvoice: v.boolean() },
+  handler: async (ctx, { quoteId, sendInvoice }) => {
+    await requireDemandesAction(ctx);
+    const row = await ctx.runQuery(internal.batire.quoteById, { quoteId });
+    if (!row) throw new ConvexError("Devis introuvable.");
+    if (row.status !== "ouvert") throw new ConvexError("Ce devis n'est plus ouvert.");
+    if (row.expiresAt < Date.now()) throw new ConvexError("Ce devis a expiré : générez-en un nouveau.");
+    const secretKey = stripeKeyForProvider(row.provider);
+    const accepted = await stripeRequest<StripeQuote>(`quotes/${row.stripeQuoteId}/accept`, secretKey, {});
+    const invoiceId = typeof accepted.invoice === "string" ? accepted.invoice : accepted.invoice?.id;
+    const now = Date.now();
+    if (!invoiceId) {
+      await ctx.runMutation(internal.batire.patchQuote, { quoteId, patch: { status: "accepte", acceptedAt: now } });
+      throw new ConvexError("Devis accepté, mais Stripe n'a pas créé de facture.");
+    }
+    let invoice = await stripeRequest<StripeInvoice>(`invoices/${invoiceId}/finalize`, secretKey, { auto_advance: "false" });
+    let sentAt: number | undefined;
+    if (sendInvoice) { invoice = await stripeRequest<StripeInvoice>(`invoices/${invoiceId}/send`, secretKey, {}); sentAt = Date.now(); }
+    await ctx.runMutation(internal.batire.patchQuote, { quoteId, patch: { status: "accepte", acceptedAt: now, ...invoicePatch(invoice), invoiceSentAt: sentAt } });
+  },
+});
+
+export const cancelQuote = action({
+  args: { quoteId: v.id("btQuotes") },
+  handler: async (ctx, { quoteId }) => {
+    await requireDemandesAction(ctx);
+    const row = await ctx.runQuery(internal.batire.quoteById, { quoteId });
+    if (!row) throw new ConvexError("Devis introuvable.");
+    if (row.status !== "ouvert") throw new ConvexError("Seul un devis ouvert peut être annulé.");
+    try { await stripeRequest(`quotes/${row.stripeQuoteId}/cancel`, stripeKeyForProvider(row.provider), {}); }
+    catch (error) { if (!/canceled|expired/i.test(error instanceof Error ? error.message : "")) throw error; }
+    await ctx.runMutation(internal.batire.patchQuote, { quoteId, patch: { status: "annule", canceledAt: Date.now() } });
+  },
+});
+
+/** Facture du devis : envoi par email, encaissement hors Stripe, ou relecture du statut. */
+export const quoteInvoiceAction = action({
+  args: { quoteId: v.id("btQuotes"), action: v.union(v.literal("send"), v.literal("markPaid"), v.literal("refresh")) },
+  handler: async (ctx, args) => {
+    await requireDemandesAction(ctx);
+    const row = await ctx.runQuery(internal.batire.quoteById, { quoteId: args.quoteId });
+    if (!row?.stripeInvoiceId) throw new ConvexError("Aucune facture pour ce devis.");
+    const secretKey = stripeKeyForProvider(row.provider);
+    const path = `invoices/${row.stripeInvoiceId}`;
+    const invoice = args.action === "send" ? await stripeRequest<StripeInvoice>(`${path}/send`, secretKey, {})
+      : args.action === "markPaid" ? await stripeRequest<StripeInvoice>(`${path}/pay`, secretKey, { paid_out_of_band: "true" })
+      : await stripeRequest<StripeInvoice>(path, secretKey);
+    await ctx.runMutation(internal.batire.patchQuote, { quoteId: args.quoteId, patch: { ...invoicePatch(invoice), ...(args.action === "send" ? { invoiceSentAt: Date.now() } : {}), ...(args.action === "markPaid" && !invoice.status_transitions?.paid_at ? { invoicePaidAt: Date.now() } : {}) } });
+  },
+});
+
+
+export const purchaseReferenceOf = internalQuery({
+  args: { orderId: v.id("btOrders") },
+  handler: async (ctx, { orderId }) => { const order = await ctx.db.get(orderId); return order?.purchaseReference ?? order?.reference ?? ""; },
+});
+
+/* ------------------------------------------------------------------ */
+/* Codes promo                                                          */
+/* ------------------------------------------------------------------ */
+
+const PROMO_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const normalizeCode = (code: string) => code.trim().toUpperCase().replace(/\s+/g, "");
+
+function promoProblem(promo: Doc<"btPromoCodes"> | null, now = Date.now()) {
+  if (!promo) return "Ce code promo n’existe pas.";
+  if (promo.canceledAt) return "Ce code promo a été annulé.";
+  if (promo.usedAt) return "Ce code promo a déjà été utilisé.";
+  if (promo.expiresAt && promo.expiresAt < now) return "Ce code promo a expiré.";
+  return null;
+}
+
+/** Remise sur les articles (hors frais de transfert), répartie au prorata des lignes. */
+function promoDiscounts(promo: Pick<Doc<"btPromoCodes">, "kind" | "value">, orders: Array<{ orderId: Id<"btOrders">; amountCents: number; pickupFeeCents: number }>) {
+  const goods = orders.map(order => Math.max(0, order.amountCents - order.pickupFeeCents));
+  const goodsTotal = goods.reduce((sum, value) => sum + value, 0);
+  const total = Math.min(goodsTotal, promo.kind === "percent" ? Math.round(goodsTotal * promo.value / 100) : promo.value);
+  const result = new Map<Id<"btOrders">, number>();
+  let left = total;
+  orders.forEach((order, index) => {
+    const share = index === orders.length - 1 ? left : Math.min(left, goodsTotal ? Math.round(total * goods[index]! / goodsTotal) : 0);
+    result.set(order.orderId, share);
+    left -= share;
+  });
+  return result;
+}
+
+/** Applique un code promo à des demandes qui viennent d'être créées, et le consomme. */
+async function applyPromoCode(ctx: MutationCtx, rawCode: string, orders: Array<{ orderId: Id<"btOrders">; amountCents: number; pickupFeeCents: number }>, reference: string) {
+  const code = normalizeCode(rawCode);
+  const promo = await ctx.db.query("btPromoCodes").withIndex("by_code", q => q.eq("code", code)).unique();
+  const problem = promoProblem(promo);
+  if (problem || !promo) throw new ConvexError(problem ?? "Code promo invalide.");
+  const discounts = promoDiscounts(promo, orders);
+  let used = 0;
+  for (const order of orders) {
+    const discount = discounts.get(order.orderId) ?? 0;
+    if (discount <= 0) continue;
+    used += discount;
+    await ctx.db.patch(order.orderId, { amountCents: order.amountCents - discount, discountCents: discount, promoCode: code });
+  }
+  await ctx.db.patch(promo._id, { usedAt: Date.now(), usedOrderIds: orders.map(order => order.orderId), usedReference: reference, usedDiscountCents: used });
+  return discounts;
+}
+
+/** Vérification au panier : le client voit sa remise avant de payer. */
+export const checkPromoCode = query({
+  args: { code: v.string() },
+  handler: async (ctx, { code }) => {
+    const normalized = normalizeCode(code);
+    if (!normalized || normalized.length > 40) return { ok: false as const, message: "Saisissez un code promo." };
+    const promo = await ctx.db.query("btPromoCodes").withIndex("by_code", q => q.eq("code", normalized)).unique();
+    const problem = promoProblem(promo);
+    if (problem || !promo) return { ok: false as const, message: problem ?? "Code promo invalide." };
+    return { ok: true as const, code: promo.code, kind: promo.kind, value: promo.value };
+  },
+});
+
+/** Codes promo émis depuis une demande (onglet Code promo du CRM). */
+export const orderPromoCodes = query({
+  args: { orderId: v.id("btOrders") },
+  handler: async (ctx, { orderId }) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "read");
+    const codes = await ctx.db.query("btPromoCodes").withIndex("by_sourceOrderId", q => q.eq("sourceOrderId", orderId)).order("desc").collect();
+    return await Promise.all(codes.map(async promo => {
+      const usedOrders = await Promise.all((promo.usedOrderIds ?? []).map(id => ctx.db.get(id)));
+      // Panier abandonné avant paiement : le code peut être rendu au client.
+      const releasable = Boolean(promo.usedAt) && usedOrders.every(order => !order || order.status === "en_attente" || order.status === "annulee");
+      return { ...promo, releasable };
+    }));
+  },
+});
+
+/**
+ * Crée un code promo, depuis une demande (le client de la demande le reçoit)
+ * ou depuis la page Codes promo (email facultatif).
+ */
+export const createPromoCode = mutation({
+  args: { orderId: v.optional(v.id("btOrders")), customerEmail: v.optional(v.string()), kind: v.union(v.literal("amount"), v.literal("percent")), value: v.number(), reason: v.optional(v.string()), validityDays: v.optional(v.number()), sendEmail: v.boolean() },
+  handler: async (ctx, args) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "update");
+    const actor = await requireUser(ctx);
+    const order = args.orderId ? await ctx.db.get(args.orderId) : null;
+    if (args.orderId && !order) throw new ConvexError("Demande introuvable.");
+    const customerEmail = order?.customer.email ?? (args.customerEmail?.trim().toLowerCase() || undefined);
+    if (customerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) throw new ConvexError("Adresse email invalide.");
+    if (args.sendEmail && !customerEmail) throw new ConvexError("Indiquez l’email du client pour lui envoyer le code.");
+    const value = Math.round(args.value);
+    if (args.kind === "percent" ? !(value >= 1 && value <= 100) : !(value >= 1 && value <= 10_000_00)) throw new ConvexError(args.kind === "percent" ? "Pourcentage entre 1 et 100." : "Montant invalide.");
+    const reason = args.reason?.trim().slice(0, 300) || undefined;
+    const days = args.validityDays === undefined ? undefined : Math.round(args.validityDays);
+    if (days !== undefined && !(days >= 1 && days <= 3650)) throw new ConvexError("Durée de validité invalide.");
+    let code = "";
+    for (let attempt = 0; attempt < 10 && !code; attempt++) {
+      const candidate = `BATIRE-${Array.from({ length: 6 }, () => PROMO_ALPHABET[Math.floor(Math.random() * PROMO_ALPHABET.length)]).join("")}`;
+      if (!(await ctx.db.query("btPromoCodes").withIndex("by_code", q => q.eq("code", candidate)).unique())) code = candidate;
+    }
+    if (!code) throw new ConvexError("Génération du code impossible, réessayez.");
+    const now = Date.now();
+    const expiresAt = days ? now + days * 86_400_000 : undefined;
+    const promoId = await ctx.db.insert("btPromoCodes", { code, kind: args.kind, value, reason, sourceOrderId: order?._id, customerEmail, expiresAt, createdBy: actor.name ?? actor.email ?? actor.subject, createdAt: now, ...(args.sendEmail ? { emailedAt: now } : {}) });
+    if (args.sendEmail && customerEmail) await ctx.scheduler.runAfter(0, internal.batireEmails.sendPromoCode, { to: customerEmail, firstName: order?.customer.firstName ?? "", code, kind: args.kind, value, reason, expiresAt });
+    return { promoId, code };
+  },
+});
+
+/** Tous les codes promo (page Codes promo du CRM), avec la demande d'origine. */
+export const listPromoCodes = query({
+  args: {},
+  handler: async (ctx) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "read");
+    const codes = await ctx.db.query("btPromoCodes").order("desc").take(1000);
+    return await Promise.all(codes.map(async promo => {
+      const source = promo.sourceOrderId ? await ctx.db.get(promo.sourceOrderId) : null;
+      const usedOrders = await Promise.all((promo.usedOrderIds ?? []).map(id => ctx.db.get(id)));
+      const releasable = Boolean(promo.usedAt) && usedOrders.every(order => !order || order.status === "en_attente" || order.status === "annulee");
+      return {
+        ...promo, releasable,
+        source: source ? { reference: source.pickupReference ?? source.purchaseReference ?? source.reference, customerName: [source.customer.firstName, source.customer.lastName].filter(Boolean).join(" "), materialTitle: source.materialTitle } : null,
+      };
+    }));
+  },
+});
+
+export const promoCodeAction = mutation({
+  args: { promoId: v.id("btPromoCodes"), action: v.union(v.literal("email"), v.literal("cancel"), v.literal("release")) },
+  handler: async (ctx, args) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "update");
+    const promo = await ctx.db.get(args.promoId);
+    if (!promo) throw new ConvexError("Code promo introuvable.");
+    if (args.action === "cancel") {
+      if (promo.usedAt) throw new ConvexError("Ce code a déjà été utilisé.");
+      await ctx.db.patch(promo._id, { canceledAt: Date.now() });
+    } else if (args.action === "release") {
+      const orders = await Promise.all((promo.usedOrderIds ?? []).map(id => ctx.db.get(id)));
+      if (!promo.usedAt || orders.some(order => order && order.status !== "en_attente" && order.status !== "annulee")) throw new ConvexError("Ce code a servi à une commande réglée ou réservée.");
+      await ctx.db.patch(promo._id, { usedAt: undefined, usedOrderIds: undefined, usedReference: undefined, usedDiscountCents: undefined });
+    } else {
+      const problem = promoProblem(promo);
+      if (problem) throw new ConvexError(problem);
+      const order = promo.sourceOrderId ? await ctx.db.get(promo.sourceOrderId) : null;
+      const to = order?.customer.email ?? promo.customerEmail;
+      if (!to) throw new ConvexError("Aucun email client.");
+      await ctx.db.patch(promo._id, { emailedAt: Date.now() });
+      await ctx.scheduler.runAfter(0, internal.batireEmails.sendPromoCode, { to, firstName: order?.customer.firstName ?? "", code: promo.code, kind: promo.kind, value: promo.value, reason: promo.reason, expiresAt: promo.expiresAt });
+    }
+  },
+});
+
+/* ------------------------------------------------------------------ */
+/* Emplacements de stockage                                             */
+/* ------------------------------------------------------------------ */
+
+const STORAGE_LOCATIONS = ["comptoir_c", "recyclerie_pays_de_bray", "esspace_150", "usine_agile", "dechet_lab"] as const;
+const slotKind = v.optional(v.union(v.literal("stockage"), v.literal("depart"), v.literal("arrivee")));
+
+function cleanSlot(location: string, label: string) {
+  if (!(STORAGE_LOCATIONS as readonly string[]).includes(location)) throw new ConvexError("Lieu inconnu.");
+  const clean = label.trim().replace(/\s+/g, " ");
+  if (!clean || clean.length > 80) throw new ConvexError("Indiquez l’emplacement (80 caractères max).");
+  return clean;
+}
+
+async function assertUniqueSlot(ctx: MutationCtx, location: string, label: string, except?: Id<"btStorageSlots">) {
+  const existing = await ctx.db.query("btStorageSlots").withIndex("by_location", q => q.eq("location", location)).collect();
+  if (existing.some(slot => slot._id !== except && slot.label.toLocaleLowerCase("fr-FR") === label.toLocaleLowerCase("fr-FR"))) throw new ConvexError("Cet emplacement existe déjà pour ce lieu.");
+}
+
+export const listStorageSlots = query({
+  args: {},
+  handler: async (ctx) => {
+    await requireCrmPermission(ctx, PAGE_MATERIAUX, "read");
+    const slots = await ctx.db.query("btStorageSlots").collect();
+    return slots.sort((a, b) => a.location.localeCompare(b.location) || a.label.localeCompare(b.label, "fr", { numeric: true }));
+  },
+});
+
+export const createStorageSlot = mutation({
+  args: { location: v.string(), label: v.string(), kind: slotKind },
+  handler: async (ctx, args) => {
+    await requireCrmPermission(ctx, PAGE_MATERIAUX, "update");
+    const label = cleanSlot(args.location, args.label);
+    await assertUniqueSlot(ctx, args.location, label);
+    const now = Date.now();
+    return await ctx.db.insert("btStorageSlots", { location: args.location, label, kind: args.kind ?? "stockage", createdAt: now, updatedAt: now });
+  },
+});
+
+/** Renommer un emplacement met aussi à jour les matériaux qui y sont rangés. */
+export const updateStorageSlot = mutation({
+  args: { slotId: v.id("btStorageSlots"), location: v.string(), label: v.string(), kind: slotKind },
+  handler: async (ctx, args) => {
+    await requireCrmPermission(ctx, PAGE_MATERIAUX, "update");
+    const slot = await ctx.db.get(args.slotId);
+    if (!slot) throw new ConvexError("Emplacement introuvable.");
+    const label = cleanSlot(args.location, args.label);
+    await assertUniqueSlot(ctx, args.location, label, slot._id);
+    const now = Date.now();
+    await ctx.db.patch(slot._id, { location: args.location, label, ...(args.kind ? { kind: args.kind } : {}), updatedAt: now });
+    if (label === slot.label && args.location === slot.location) return 0;
+    let moved = 0;
+    for await (const material of ctx.db.query("btMaterials")) {
+      if (material.location !== slot.label || storageSiteId(material.depot) !== slot.location) continue;
+      await ctx.db.patch(material._id, { location: label, ...(args.location !== slot.location ? { depot: storageSiteName(args.location) } : {}), updatedAt: now });
+      moved++;
+    }
+    return moved;
+  },
+});
+
+/** Les matériaux gardent leur emplacement en texte : la suppression ne vide aucune fiche. */
+export const removeStorageSlot = mutation({
+  args: { slotId: v.id("btStorageSlots") },
+  handler: async (ctx, { slotId }) => {
+    await requireCrmPermission(ctx, PAGE_MATERIAUX, "update");
+    await ctx.db.delete(slotId);
+  },
+});
+
+
+/* ------------------------------------------------------------------ */
+/* Facturation : devis et factures (Recyclerie / MATERIOSOL)           */
+/* ------------------------------------------------------------------ */
+
+type Issuer = "recyclerie" | "materiosol";
+const issuerOfCategory = (category: string): Issuer => isRecyclerieFurniture(category) ? "recyclerie" : "materiosol";
+const ISSUER_PREFIX: Record<Issuer, string> = { recyclerie: "RPB", materiosol: "MS" };
+const fold = (value: string) => value.normalize("NFD").replace(/[̀-ͯ]/g, "").toLocaleLowerCase("fr-FR");
+const clean = (value?: string, max = 200) => { const text = value?.trim().replace(/\s+/g, " "); return text ? text.slice(0, max) : undefined; };
+const isoDay = (at: number) => new Date(at).toLocaleDateString("sv-SE", { timeZone: "Europe/Paris" });
+const addDays = (day: string, days: number) => { const date = new Date(`${day}T12:00:00Z`); date.setUTCDate(date.getUTCDate() + days); return date.toISOString().slice(0, 10); };
+
+const billingClientFields = {
+  company: v.optional(v.string()), firstName: v.optional(v.string()), lastName: v.optional(v.string()),
+  email: v.optional(v.string()), phone: v.optional(v.string()), address: v.optional(v.string()),
+  postalCode: v.optional(v.string()), city: v.optional(v.string()), siret: v.optional(v.string()), vatNumber: v.optional(v.string()),
+};
+
+function cleanClient(client: Record<string, string | undefined>) {
+  const result = {
+    company: clean(client.company), firstName: clean(client.firstName, 100), lastName: clean(client.lastName, 100),
+    email: clean(client.email, 200)?.toLowerCase(), phone: clean(client.phone, 40), address: clean(client.address, 300),
+    postalCode: clean(client.postalCode, 20), city: clean(client.city, 120), siret: clean(client.siret, 30), vatNumber: clean(client.vatNumber, 30),
+  };
+  if (!result.company && !result.firstName && !result.lastName) throw new ConvexError("Indiquez le nom du client ou sa raison sociale.");
+  if (result.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(result.email)) throw new ConvexError("Adresse email du client invalide.");
+  return result;
+}
+
+/** Articles Bâtire à ajouter à un devis, avec leur émetteur de facture. */
+export const searchBillingMaterials = query({
+  args: { search: v.string() },
+  handler: async (ctx, { search }) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "read");
+    const needle = fold(search.trim());
+    if (needle.length < 2) return [];
+    const rows = await ctx.db.query("btMaterials").order("desc").take(3000);
+    const found = rows.filter(material => [material.title, material.reference, material.qrReference, material.brand].some(value => value && fold(value).includes(needle))).slice(0, 20);
+    return await Promise.all(found.map(async material => ({
+      _id: material._id, title: material.title, price: material.price, unit: material.unit, quantity: material.quantity, status: material.status,
+      category: material.category, reference: material.reference ?? material.qrReference, depot: material.depot,
+      issuer: issuerOfCategory(material.category), thumbUrl: material.photos[0] ? await thumbnailUrl(ctx, material.photos[0]) : null,
+    })));
+  },
+});
+
+/** Clients : ceux de la facturation et les comptes de la boutique (profils donateurs / clients). */
+export const searchBillingClients = query({
+  args: { search: v.string() },
+  handler: async (ctx, { search }) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "read");
+    const needle = fold(search.trim());
+    if (needle.length < 2) return [];
+    const match = (values: Array<string | undefined>) => values.some(value => value && fold(value).includes(needle));
+    const billing = (await ctx.db.query("btBillingClients").take(2000)).filter(client => match([client.company, client.firstName, client.lastName, client.email, client.phone, client.city, `${client.firstName ?? ""} ${client.lastName ?? ""}`]));
+    const known = new Set(billing.map(client => client.email).filter(Boolean));
+    const profiles = (await ctx.db.query("btDonorProfiles").take(3000)).filter(profile => !(profile.email && known.has(profile.email.toLowerCase())) && match([profile.company, profile.firstName, profile.lastName, profile.email, profile.phone, profile.city, `${profile.firstName ?? ""} ${profile.lastName ?? ""}`]));
+    const pick = (row: { company?: string; firstName?: string; lastName?: string; email?: string; phone?: string; address?: string; postalCode?: string; city?: string; siret?: string }) =>
+      ({ company: row.company, firstName: row.firstName, lastName: row.lastName, email: row.email, phone: row.phone, address: row.address, postalCode: row.postalCode, city: row.city, siret: row.siret });
+    return [
+      ...billing.slice(0, 15).map(client => ({ source: "facturation" as const, clientId: client._id, ...pick(client), vatNumber: client.vatNumber })),
+      ...profiles.slice(0, 10).map(profile => ({ source: "boutique" as const, clientId: undefined, ...pick(profile), vatNumber: undefined })),
+    ];
+  },
+});
+
+export const createBillingClient = mutation({
+  args: billingClientFields,
+  handler: async (ctx, args) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "update");
+    const client = cleanClient(args);
+    const now = Date.now();
+    return await ctx.db.insert("btBillingClients", { ...client, createdAt: now, updatedAt: now });
+  },
+});
+
+export const listBillingDocs = query({
+  args: { type: v.union(v.literal("devis"), v.literal("facture")) },
+  handler: async (ctx, { type }) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "read");
+    const docs = await ctx.db.query("btBillingDocs").withIndex("by_type", q => q.eq("type", type)).order("desc").take(500);
+    return await Promise.all(docs.map(async doc => {
+      const linked = doc.invoiceId ? await ctx.db.get(doc.invoiceId) : doc.sourceQuoteId ? await ctx.db.get(doc.sourceQuoteId) : null;
+      const order = doc.orderId ? await ctx.db.get(doc.orderId) : null;
+      return { ...doc, client: await completeClient(ctx, doc.client, { clientId: doc.clientId, userId: order?.userId }), linkedNumber: linked?.number };
+    }));
+  },
+});
+
+export const billingDocById = internalQuery({
+  args: { id: v.id("btBillingDocs") },
+  handler: async (ctx, { id }) => await ctx.db.get(id),
+});
+
+export const markBillingDocSent = internalMutation({
+  args: { id: v.id("btBillingDocs"), to: v.string() },
+  handler: async (ctx, { id, to }) => { await ctx.db.patch(id, { sentAt: Date.now(), sentTo: to }); },
+});
+
+/** Envoie le PDF (généré dans le navigateur, celui que l'équipe vient de prévisualiser) au client. */
+export const sendBillingDoc = action({
+  args: { id: v.id("btBillingDocs"), to: v.string(), message: v.optional(v.string()), pdfBase64: v.string() },
+  handler: async (ctx, args) => {
+    const access = await ctx.runQuery(api.permissions.myAccess, {});
+    if (!accessAllows(access, PAGE_DEMANDES, "update")) throw new ConvexError("Accès CRM insuffisant.");
+    const doc = await ctx.runQuery(internal.batire.billingDocById, { id: args.id });
+    if (!doc) throw new ConvexError("Document introuvable.");
+    const to = args.to.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) throw new ConvexError("Adresse email invalide.");
+    if (!/^[A-Za-z0-9+/]+=*$/.test(args.pdfBase64) || args.pdfBase64.length > 4_000_000) throw new ConvexError("PDF invalide.");
+    const issuerName = doc.issuer === "recyclerie" ? "Recyclerie du Pays de Bray" : "MATERIOSOL";
+    const fr = (day?: string) => day ? new Date(`${day}T12:00:00Z`).toLocaleDateString("fr-FR", { timeZone: "Europe/Paris" }) : undefined;
+    const name = doc.client.company ? "" : [doc.client.firstName, doc.client.lastName].filter(Boolean).join(" ");
+    const ok = await sendBillingDocMail({
+      to, name, type: doc.type, number: doc.number, issuerName,
+      total: (doc.totalCents / 100).toLocaleString("fr-FR", { style: "currency", currency: "EUR" }),
+      until: fr(doc.type === "devis" ? doc.validUntil : doc.dueDate), message: args.message?.trim().slice(0, 2000) || undefined, pdfBase64: args.pdfBase64,
+    });
+    if (!ok) throw new ConvexError("L’email n’a pas pu être envoyé. Réessayez dans un instant.");
+    await ctx.runMutation(internal.batire.markBillingDocSent, { id: args.id, to });
+  },
+});
+
+type BillingClientData = Doc<"btBillingDocs">["client"];
+const CLIENT_KEYS = ["company", "firstName", "lastName", "email", "phone", "address", "postalCode", "city", "siret", "vatNumber"] as const;
+
+/**
+ * Coordonnées complètes d'un client : ce qui est saisi d'abord, puis sa fiche
+ * de facturation, puis son compte boutique (adresse, SIRET…). Une demande ne
+ * porte que nom, email et téléphone.
+ */
+export async function completeClient(ctx: QueryCtx | MutationCtx, client: BillingClientData, refs: { clientId?: Id<"btBillingClients">; userId?: string } = {}): Promise<BillingClientData> {
+  const billing = (refs.clientId ? await ctx.db.get(refs.clientId) : null)
+    ?? (client.email ? await ctx.db.query("btBillingClients").withIndex("by_email", q => q.eq("email", client.email!.toLowerCase())).first() : null);
+  const profile = refs.userId ? await ctx.db.query("btDonorProfiles").withIndex("by_clerkId", q => q.eq("clerkId", refs.userId!)).unique() : null;
+  const result: BillingClientData = { ...client };
+  // Adresse de facturation de l'espace client : prioritaire sur toute adresse plus ancienne.
+  if (profile?.address?.trim() && profile.postalCode?.trim() && profile.city?.trim()) {
+    result.address = profile.address.trim();
+    result.postalCode = profile.postalCode.trim();
+    result.city = profile.city.trim();
+  }
+  for (const key of CLIENT_KEYS) {
+    if (result[key]?.trim()) continue;
+    const value = (billing as Record<string, unknown> | null)?.[key] ?? (profile as Record<string, unknown> | null)?.[key];
+    if (typeof value === "string" && value.trim()) result[key] = value.trim();
+  }
+  return result;
+}
+
+/** Client d'une demande, complété (adresse…) pour pré-remplir un devis / une facture. */
+export const orderBillingClient = query({
+  args: { orderId: v.id("btOrders") },
+  handler: async (ctx, { orderId }) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "read");
+    const order = await ctx.db.get(orderId);
+    if (!order) return null;
+    const { company, firstName, lastName, email, phone } = order.customer;
+    return await completeClient(ctx, { company, firstName, lastName, email, phone }, { userId: order.userId });
+  },
+});
+
+/** Devis et factures d'une demande (onglet Facturation de la popup). */
+export const orderBillingDocs = query({
+  args: { orderId: v.id("btOrders") },
+  handler: async (ctx, { orderId }) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "read");
+    const docs = await ctx.db.query("btBillingDocs").withIndex("by_orderId", q => q.eq("orderId", orderId)).order("desc").collect();
+    const order = await ctx.db.get(orderId);
+    return await Promise.all(docs.map(async doc => {
+      const linked = doc.invoiceId ? await ctx.db.get(doc.invoiceId) : doc.sourceQuoteId ? await ctx.db.get(doc.sourceQuoteId) : null;
+      return { ...doc, client: await completeClient(ctx, doc.client, { clientId: doc.clientId, userId: order?.userId }), linkedNumber: linked?.number };
+    }));
+  },
+});
+
+async function nextBillingNumber(ctx: MutationCtx, issuer: Issuer, type: "devis" | "facture", issueDate: string) {
+  const year = Number(issueDate.slice(0, 4));
+  const last = await ctx.db.query("btBillingDocs").withIndex("by_issuer_type_year_seq", q => q.eq("issuer", issuer).eq("type", type).eq("year", year)).order("desc").first();
+  const seq = (last?.seq ?? 0) + 1;
+  return { year, seq, number: `${type === "devis" ? "DEV" : "FAC"}-${ISSUER_PREFIX[issuer]}-${year}-${String(seq).padStart(4, "0")}` };
+}
+
+/**
+ * Émet un devis ou une facture. L'émetteur découle des articles : mobilier →
+ * Recyclerie, le reste → MATERIOSOL. Un document ne mélange pas les deux.
+ */
+export const createBillingDoc = mutation({
+  args: {
+    type: v.union(v.literal("devis"), v.literal("facture")),
+    issuer: v.optional(v.union(v.literal("recyclerie"), v.literal("materiosol"))),
+    clientId: v.optional(v.id("btBillingClients")),
+    client: v.object(billingClientFields),
+    lines: v.array(v.object({ materialId: v.optional(v.id("btMaterials")), label: v.string(), quantity: v.number(), unit: v.optional(v.string()), unitPriceCents: v.number() })),
+    vatRate: v.number(),
+    validityDays: v.optional(v.number()),
+    dueDays: v.optional(v.number()),
+    notes: v.optional(v.string()),
+    orderId: v.optional(v.id("btOrders")),
+  },
+  handler: async (ctx, args) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "update");
+    const actor = await requireUser(ctx);
+    const sourceOrder = args.orderId ? await ctx.db.get(args.orderId) : null;
+    if (args.orderId && !sourceOrder) throw new ConvexError("Demande introuvable.");
+    const client = await completeClient(ctx, cleanClient(args.client), { clientId: args.clientId, userId: sourceOrder?.userId });
+    if (!args.lines.length || args.lines.length > 60) throw new ConvexError("Le document doit compter entre 1 et 60 lignes.");
+    if (![0, 5.5, 10, 20].includes(args.vatRate)) throw new ConvexError("Taux de TVA invalide.");
+    const issuers = new Set<Issuer>();
+    const lines = [];
+    for (const line of args.lines) {
+      const label = clean(line.label, 300);
+      if (!label) throw new ConvexError("Chaque ligne doit avoir une désignation.");
+      if (!Number.isFinite(line.quantity) || line.quantity <= 0 || line.quantity > 1_000_000) throw new ConvexError(`Quantité invalide pour « ${label} ».`);
+      // Une ligne libre peut être négative (remise, code promo) ; un article, non.
+      if (!Number.isInteger(line.unitPriceCents) || line.unitPriceCents < (line.materialId ? 0 : -100_000_000) || line.unitPriceCents > 100_000_000) throw new ConvexError(`Prix invalide pour « ${label} ».`);
+      if (line.materialId) {
+        const material = await ctx.db.get(line.materialId);
+        if (!material) throw new ConvexError(`Article introuvable : « ${label} ».`);
+        issuers.add(issuerOfCategory(material.category));
+      }
+      lines.push({ materialId: line.materialId, label, quantity: line.quantity, unit: clean(line.unit, 20), unitPriceCents: line.unitPriceCents });
+    }
+    if (issuers.size > 1) throw new ConvexError("Le mobilier est facturé par la Recyclerie et les autres matériaux par MATERIOSOL : faites deux documents.");
+    const issuer = [...issuers][0] ?? args.issuer;
+    if (!issuer) throw new ConvexError("Choisissez l’émetteur du document.");
+    const totalCents = lines.reduce((sum, line) => sum + Math.round(line.quantity * line.unitPriceCents), 0);
+    if (totalCents < 0) throw new ConvexError("Le total du document ne peut pas être négatif.");
+    const now = Date.now();
+    const issueDate = isoDay(now);
+    const { year, seq, number } = await nextBillingNumber(ctx, issuer, args.type, issueDate);
+    let clientId = args.clientId;
+    if (!clientId && client.email) clientId = (await ctx.db.query("btBillingClients").withIndex("by_email", q => q.eq("email", client.email)).first())?._id;
+    if (!clientId) clientId = await ctx.db.insert("btBillingClients", { ...client, createdAt: now, updatedAt: now });
+    const days = (value: number | undefined, fallback: number) => Math.min(365, Math.max(0, Math.round(value ?? fallback)));
+    const id = await ctx.db.insert("btBillingDocs", {
+      type: args.type, issuer, number, year, seq, status: args.type === "devis" ? "en_attente" : "a_regler",
+      clientId, client, lines, vatRate: args.vatRate, totalCents, issueDate,
+      ...(args.type === "devis" ? { validUntil: addDays(issueDate, days(args.validityDays, 30)) } : { dueDate: addDays(issueDate, days(args.dueDays, 30)) }),
+      notes: clean(args.notes, 1000), orderId: args.orderId, createdBy: actor.name ?? actor.email ?? actor.subject, createdAt: now, statusAt: now,
+    });
+    return { id, number };
+  },
+});
+
+export const setQuoteStatus = mutation({
+  args: { id: v.id("btBillingDocs"), status: v.union(v.literal("en_attente"), v.literal("accepte"), v.literal("refuse"), v.literal("annule")) },
+  handler: async (ctx, { id, status }) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "update");
+    const doc = await ctx.db.get(id);
+    if (!doc || doc.type !== "devis") throw new ConvexError("Devis introuvable.");
+    if (doc.invoiceId) throw new ConvexError("Ce devis a déjà été facturé.");
+    await ctx.db.patch(id, { status, statusAt: Date.now() });
+  },
+});
+
+/** Devis accepté → facture (mêmes lignes, client et émetteur), numérotée à part. */
+export const convertQuoteToInvoice = mutation({
+  args: { id: v.id("btBillingDocs"), dueDays: v.optional(v.number()) },
+  handler: async (ctx, { id, dueDays }) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "update");
+    const actor = await requireUser(ctx);
+    const quote = await ctx.db.get(id);
+    if (!quote || quote.type !== "devis") throw new ConvexError("Devis introuvable.");
+    if (quote.invoiceId) throw new ConvexError("Ce devis a déjà été facturé.");
+    if (quote.status === "refuse" || quote.status === "annule") throw new ConvexError("Un devis refusé ou annulé ne peut pas être facturé.");
+    const now = Date.now();
+    const issueDate = isoDay(now);
+    const { year, seq, number } = await nextBillingNumber(ctx, quote.issuer, "facture", issueDate);
+    const invoiceId = await ctx.db.insert("btBillingDocs", {
+      type: "facture", issuer: quote.issuer, number, year, seq, status: "a_regler", clientId: quote.clientId, client: quote.client, lines: quote.lines,
+      vatRate: quote.vatRate, totalCents: quote.totalCents, issueDate, dueDate: addDays(issueDate, Math.min(365, Math.max(0, Math.round(dueDays ?? 30)))),
+      notes: quote.notes, sourceQuoteId: quote._id, orderId: quote.orderId, createdBy: actor.name ?? actor.email ?? actor.subject, createdAt: now, statusAt: now,
+    });
+    await ctx.db.patch(quote._id, { status: "accepte", invoiceId, statusAt: now });
+    return { id: invoiceId, number };
+  },
+});
+
+export const setInvoicePaid = mutation({
+  args: { id: v.id("btBillingDocs"), paid: v.boolean(), paymentMethod: v.optional(v.string()) },
+  handler: async (ctx, { id, paid, paymentMethod }) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "update");
+    const doc = await ctx.db.get(id);
+    if (!doc || doc.type !== "facture") throw new ConvexError("Facture introuvable.");
+    const now = Date.now();
+    await ctx.db.patch(id, paid ? { status: "payee", paidAt: now, paymentMethod: clean(paymentMethod, 60), statusAt: now } : { status: "a_regler", paidAt: undefined, paymentMethod: undefined, statusAt: now });
+  },
+});
+
+
+export const PAYMENT_LABELS: Record<string, string> = { card: "Carte bancaire", cash: "Espèces", bank_transfer: "Virement" };
+
+/**
+ * Facture d'une demande payée : lot, transfert, remise du code promo, au
+ * montant réellement encaissé (TTC, TVA 20 %). Ne fait rien si la demande a
+ * déjà la sienne.
+ */
+async function ensureOrderInvoice(ctx: MutationCtx, orderId: Id<"btOrders">, createdBy = "Automatique (paiement)") {
+  const order = await ctx.db.get(orderId);
+  if (!order || order.status !== "payee") return null;
+  const existing = (await ctx.db.query("btBillingDocs").withIndex("by_orderId", q => q.eq("orderId", orderId)).collect()).find(doc => doc.type === "facture");
+  if (existing) return existing._id;
+  const material = await ctx.db.get(order.materialId);
+  const issuer = issuerOfCategory(material?.category ?? "");
+  const fee = order.pickupFeeCents ?? 0;
+  const discount = order.discountCents ?? 0;
+  const goods = order.amountCents - fee + discount;
+  const unitCents = Math.round(order.unitPrice * 100);
+  // Quantité fractionnaire dont l'arrondi diffère de l'encaissé : une seule ligne au montant exact.
+  const lot = Math.round(order.quantity * unitCents) === goods
+    ? { materialId: order.materialId, label: order.materialTitle, quantity: order.quantity, unit: order.unit, unitPriceCents: unitCents }
+    : { materialId: order.materialId, label: `${order.materialTitle} — ${order.quantity} ${order.unit}`, quantity: 1, unit: undefined, unitPriceCents: goods };
+  const lines = [lot,
+    ...(fee ? [{ materialId: undefined, label: "Transfert vers le lieu de retrait", quantity: 1, unit: undefined, unitPriceCents: fee }] : []),
+    ...(discount ? [{ materialId: undefined, label: `Remise${order.promoCode ? ` · code ${order.promoCode}` : ""}`, quantity: 1, unit: undefined, unitPriceCents: -discount }] : []),
+  ];
+  const now = Date.now();
+  const issueDate = isoDay(now);
+  const { year, seq, number } = await nextBillingNumber(ctx, issuer, "facture", issueDate);
+  const customer = order.customer;
+  const client = await completeClient(ctx, { company: customer.company, firstName: customer.firstName, lastName: customer.lastName, email: customer.email, phone: customer.phone }, { userId: order.userId });
+  const clientId = (await ctx.db.query("btBillingClients").withIndex("by_email", q => q.eq("email", customer.email)).first())?._id
+    ?? await ctx.db.insert("btBillingClients", { ...client, createdAt: now, updatedAt: now });
+  return await ctx.db.insert("btBillingDocs", {
+    type: "facture", issuer, number, year, seq, status: "payee", clientId, client, lines, vatRate: 20,
+    totalCents: lines.reduce((sum, line) => sum + Math.round(line.quantity * line.unitPriceCents), 0),
+    issueDate, dueDate: issueDate, notes: `Demande Bâtire #${order.pickupReference ?? order.purchaseReference ?? order.reference}`,
+    orderId, paidAt: order.paidAt ?? now, paymentMethod: PAYMENT_LABELS[order.paymentMethod ?? "card"],
+    createdBy, createdAt: now, statusAt: now,
+  });
+}
+
+/** Pour une demande payée sans facture (ancienne, ou génération échouée) : émet sa facture. */
+export const generateOrderInvoice = mutation({
+  args: { orderId: v.id("btOrders") },
+  handler: async (ctx, { orderId }) => {
+    await requireCrmPermission(ctx, PAGE_DEMANDES, "update");
+    const actor = await requireUser(ctx);
+    const order = await ctx.db.get(orderId);
+    if (!order || order.status !== "payee") throw new ConvexError("La demande n’est pas payée.");
+    const id = await ensureOrderInvoice(ctx, orderId, actor.name ?? actor.email ?? actor.subject);
+    if (!id) throw new ConvexError("Facture impossible à générer.");
+    return id;
   },
 });

@@ -54,6 +54,7 @@ import { PortalButton } from "./components/PortalButton";
 import { HelpButton } from "./components/HelpButton";
 import { VintedMailbox } from "./components/VintedMailbox";
 import { SalesReports } from "./components/SalesReports";
+import { BundleSaleDialog, BundleSaleNotice, PriceGuideHint, PriceGuidePanel } from "./components/PriceGuide";
 import { Customers } from "./components/Customers";
 import { PhotoRecompressModal } from "./components/PhotoRecompressModal";
 import { useKlydeCart } from "./lib/useKlydeCart";
@@ -1256,6 +1257,8 @@ function AppContent({
   const [stockView, setStockView] = useState<"list" | "grid">("list");
   const [selectedItemIds, setSelectedItemIds] = useState<Set<Id<"klydeItems">>>(() => new Set());
   const [bulkActionsOpen, setBulkActionsOpen] = useState(false);
+  // « Même vente » : plusieurs articles achetés dans un seul panier.
+  const [bundleOpen, setBundleOpen] = useState(false);
   const bulkActionsRef = useRef<HTMLDivElement>(null);
   // Volet « Nouvel article » : publier directement sur la boutique.
   const [publishOnCreate, setPublishOnCreate] = useState(false);
@@ -2543,6 +2546,13 @@ function AppContent({
       {recompressOpen ? (
         <PhotoRecompressModal onClose={() => setRecompressOpen(false)} />
       ) : null}
+      {bundleOpen && selectedItems.length >= 2 ? (
+        <BundleSaleDialog
+          items={selectedItems}
+          onClose={() => setBundleOpen(false)}
+          onDone={() => { setBundleOpen(false); setSelectedItemIds(new Set()); }}
+        />
+      ) : null}
       <aside className="fixed inset-y-0 left-0 z-30 hidden w-56 flex-col border-r border-[var(--border)] bg-[var(--sidebar)] md:flex">
         <div className="flex items-center justify-between gap-2 p-4">
           <Logo theme={theme} />
@@ -2841,11 +2851,14 @@ function AppContent({
           )}
 
           {activeTab === "rapports" ? (
-            <SalesReports
-              canShare={canShareReports}
-              canEnterStore={canEnterStoreRevenue}
-              canDeleteStore={canDeleteStoreRevenue}
-            />
+            <>
+              <SalesReports
+                canShare={canShareReports}
+                canEnterStore={canEnterStoreRevenue}
+                canDeleteStore={canDeleteStoreRevenue}
+              />
+              <PriceGuidePanel />
+            </>
           ) : activeTab === "vinted" ? (
             <VintedMailbox canUpdate={canUpdateVinted} canManage={canManageVinted} />
           ) : activeTab === "clients" ? (
@@ -2956,6 +2969,16 @@ function AppContent({
                                       {label}
                                     </button>
                                   ))}
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() => { setBulkActionsOpen(false); setBundleOpen(true); }}
+                                    disabled={selectedItems.length < 2}
+                                    title={selectedItems.length < 2 ? "Sélectionnez au moins 2 articles achetés ensemble" : undefined}
+                                    className="block w-full px-3 py-2 text-left text-sm font-semibold text-[var(--primary)] hover:bg-[var(--muted)] disabled:cursor-not-allowed disabled:opacity-40"
+                                  >
+                                    Même vente (un seul panier)…
+                                  </button>
                                   <div className="my-1 border-t border-[var(--border)]" />
                                   <button
                                     type="button"
@@ -3588,6 +3611,7 @@ function AppContent({
                       <h3 className="text-sm font-semibold">Avancement de la vente</h3>
                       <p className="mt-1 text-xs text-[var(--muted-foreground)]">Chaque étape est sauvegardée et contrôlée avant validation.</p>
                     </div>
+                    <BundleSaleNotice item={sheetItem} siblings={sheetItem.saleBundleId ? allItems.filter((other) => other.saleBundleId === sheetItem.saleBundleId) : []} canUpdate={canUpdate} />
                     {sheetItem.status === "stock_b" ? (
                       <p className="rounded-md bg-orange-50 px-3 py-2 text-sm text-orange-800">Cet article est dans le Stock B : il ne suit pas le parcours de vente en ligne.</p>
                     ) : sheetItem.status === "magasin" ? (
@@ -3783,6 +3807,7 @@ function AppContent({
                     <span className="text-xl font-semibold text-[var(--muted-foreground)]">€</span>
                   </div>
                 </label>
+                <PriceGuideHint category={form.category} subcategory={form.subcategory} subsubcategory={form.subsubcategory} material={form.material} condition={form.condition} excludeId={editingId ?? undefined} onApply={(price) => update("price", String(price))} />
                 <label className="grid gap-1.5">
                   <span className="text-xs font-medium text-[var(--muted-foreground)]">Prix de vente réel</span>
                   <div className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--input)] px-3 focus-within:border-[var(--primary)]">
@@ -4261,6 +4286,9 @@ function AppContent({
                 ) : null}
                 <Field label="Prix">
                   <input className={inputClass()} inputMode="decimal" value={form.price} onChange={(event) => update("price", event.target.value)} />
+                  <div className="mt-2">
+                    <PriceGuideHint category={form.category} subcategory={form.subcategory} subsubcategory={form.subsubcategory} material={form.material} condition={form.condition} onApply={(price) => update("price", String(price))} />
+                  </div>
                 </Field>
                 <Field label="Colis">
                   <select className={inputClass()} value={form.parcelSize} onChange={(event) => update("parcelSize", event.target.value)}>
