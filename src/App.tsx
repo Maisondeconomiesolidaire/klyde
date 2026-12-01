@@ -94,6 +94,8 @@ type FormState = {
   price: string;
   actualSalePrice: string;
   viewsAtSale: string;
+  /** Date de vente (AAAA-MM-JJ) : celle du rapport mensuel. */
+  saleDate: string;
   parcelSize: string;
   gender: string;
   style: string;
@@ -132,6 +134,7 @@ const initialForm: FormState = {
   price: "",
   actualSalePrice: "",
   viewsAtSale: "",
+  saleDate: "",
   parcelSize: "Moyen",
   gender: "",
   style: "",
@@ -451,6 +454,11 @@ function itemRevenue(item: ListedItem): number {
  * affiché. Un `actualSalePrice` à 0 est traité comme absent — d'anciens
  * enregistrements en ont posé un par le simple fait d'un champ laissé vide.
  */
+/** Jour (AAAA-MM-JJ) d'un instant, à l'heure de Paris ; vide si absent. */
+function parisDay(time: number | undefined) {
+  return time === undefined ? "" : new Date(time).toLocaleDateString("sv-SE", { timeZone: "Europe/Paris" });
+}
+
 function realPrice(item: { actualSalePrice?: number; price?: number }) {
   return item.actualSalePrice || item.price;
 }
@@ -1532,6 +1540,7 @@ function AppContent({
       price: item.price != null ? String(item.price) : "",
       actualSalePrice: item.actualSalePrice ? String(item.actualSalePrice) : "",
       viewsAtSale: item.viewsAtSale != null ? String(item.viewsAtSale) : "",
+      saleDate: parisDay(item.saleRecordedAt ?? item.soldAt),
       parcelSize: item.parcelSize ?? "Moyen",
       gender: item.gender ?? "",
       style: item.style ?? "",
@@ -1938,6 +1947,7 @@ function AppContent({
       price: asNumber(form.price),
       actualSalePrice: asNumber(form.actualSalePrice),
       viewsAtSale: asNumber(form.viewsAtSale),
+      saleDate: form.saleDate || undefined,
       parcelSize: form.parcelSize || undefined,
       gender: form.gender || undefined,
       style: form.style || undefined,
@@ -2004,7 +2014,7 @@ function AppContent({
       if (status === "envoye") {
         await updateTrackingNotes({ id: editingId, trackingNotes: shipmentNote || undefined });
       }
-      await advanceWorkflow({ id: editingId, status });
+      await advanceWorkflow({ id: editingId, status, saleDate: status === "en_cours_envoi" ? form.saleDate || parisDay(Date.now()) : undefined });
       setJustSaved(true);
       window.setTimeout(() => setJustSaved(false), 2000);
     } catch (err) {
@@ -3667,6 +3677,10 @@ function AppContent({
                                   <span className="font-semibold text-[var(--muted-foreground)]">vues</span>
                                 </div>
                               </label>
+                              <label className="grid gap-1.5 text-xs font-medium text-[var(--muted-foreground)]">
+                                Date de vente
+                                <input className="h-10 rounded-md border border-[var(--border)] bg-[var(--input)] px-3 text-base font-semibold text-[var(--foreground)] outline-none focus:border-[var(--primary)]" type="date" max={parisDay(Date.now())} value={form.saleDate || parisDay(Date.now())} onChange={(event) => update("saleDate", event.target.value)} />
+                              </label>
                             </div>
                           ) : null}
                           {step.status === "envoye" && next ? (
@@ -3816,6 +3830,13 @@ function AppContent({
                   </div>
                   <span className="text-xs text-[var(--muted-foreground)]">À renseigner si une offre est acceptée ; utilisé pour le chiffre d’affaires.</span>
                 </label>
+                {form.saleDate ? (
+                  <label className="grid gap-1.5">
+                    <span className="text-xs font-medium text-[var(--muted-foreground)]">Date de vente</span>
+                    <input className="h-12 rounded-md border border-[var(--border)] bg-[var(--input)] px-3 text-lg font-semibold outline-none focus:border-[var(--primary)]" type="date" max={parisDay(Date.now())} value={form.saleDate} onChange={(event) => update("saleDate", event.target.value)} />
+                    <span className="text-xs text-[var(--muted-foreground)]">Le rapport mensuel compte la vente à cette date, même si vous corrigez le prix plus tard.</span>
+                  </label>
+                ) : null}
                 <label className="grid gap-1.5">
                   <span className="text-xs font-medium text-[var(--muted-foreground)]">Vues au moment de la vente</span>
                   <div className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--input)] px-3 focus-within:border-[var(--primary)]">
